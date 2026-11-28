@@ -1,4 +1,14 @@
 import { buildBookmarkDigest } from "./bookmark-digest";
+import {
+  DEFAULT_COOLDOWN_DAYS,
+  collectReadArticleUrls,
+  domainOfUrl,
+  extractLinksFromTsx,
+  findDuplicateLinks,
+  formatDuplicateError,
+  pruneShownHistory,
+  recentlyScrapedDomainSet,
+} from "./dedupe";
 import { buildHistoryDigest } from "./history-digest";
 import { HOMEPAGE_SYSTEM_PROMPT, buildKickoffMessage } from "./prompt";
 import { DEFAULT_BLOCKED_SITES, isAllowedUrl, isBlocked, isPrivateAddress, normalizeBlockList } from "./site-filter";
@@ -15,9 +25,12 @@ import type {
   GetPageHtmlResult,
   HomepageBuildResult,
   RunCallbacks,
+  ShownLedger,
 } from "./types";
 
 export { credentialNeedle };
+
+const DEFAULT_MAX_DUP_REJECTIONS = 2;
 
 export interface RunOptions {
   baseUrl: string;
@@ -27,6 +40,12 @@ export interface RunOptions {
   userSystemPrompt?: string;
   /** Re-read before every tool call so settings saved mid-build take effect. */
   blockedSites?: string[] | (() => Promise<string[]>);
+  /** Recently shown links and scraped domains, used to prevent cross-edition repeats. */
+  recentExposure?: ShownLedger;
+  /** Days to cool down previously shown/read articles. Default 7. */
+  cooldownDays?: number;
+  /** Max times submitHomepage rejects repeated links before accepting with a log note. Default 2. */
+  maxDuplicateRejections?: number;
   /** Optional host-provided source check (e.g. TSX compile) before accepting a submission. */
   validateSource?: (source: string) => string | null;
   callbacks?: RunCallbacks;
@@ -41,11 +60,41 @@ export async function runHomepageBuild(opts: RunOptions): Promise<HomepageBuildR
   if (!model.trim()) throw new Error("model must be nonempty");
   if (!apiKey.trim()) throw new Error("apiKey must be nonempty");
 
+  const now = opts.now ?? new Date();
+  const nowIso = now.toISOString();
+  const cooldownDays = opts.cooldownDays ?? DEFAULT_COOLDOWN_DAYS;
+  const maxDupRejections = Math.max(0, opts.maxDuplicateRejections ?? DEFAULT_MAX_DUP_REJECTIONS);
+  const prunedExposure = pruneShownHistory(opts.recentExposure, now, cooldownDays);
+  const blockedRepeatUrls = new Set<string>(prunedExposure.items.map((item) => item.url));
+  const recentScrapedDomains = recentlyScrapedDomainSet(prunedExposure, now);
+  const scrapedDomainsThisRun: Record<string, string> = {};
+  let dupRejections = 0;
+
   const readBlockedSites = async () => {
     const listed = typeof opts.blockedSites === "function" ? await opts.blockedSites() : opts.blockedSites;
     return normalizeBlockList(listed ?? DEFAULT_BLOCKED_SITES);
   };
   let code: string | undefined;
+
+  const checkSource = (source: string): string | null => {
+    const baseError = homepageSourceError(source, baseUrl, apiKey) ?? opts.validateSource?.(source) ?? null;
+    if (baseError) return baseError;
+
+    const duplicates = findDuplicateLinks(source, blockedRepeatUrls);
+    if (duplicates.length > 0) {
+      if (dupRejections < maxDupRejections) {
+        dupRejections += 1;
+        callbacks?.onLog?.(
+          `dedupe: rejected ${duplicates.length} repeated link(s) (attempt ${dupRejections}/${maxDupRejections})`,
+        );
+        return formatDuplicateError(duplicates);
+      }
+      callbacks?.onLog?.(
+        `dedupe: accepted with ${duplicates.length} repeated link(s) after ${dupRejections} rejection(s)`,
+      );
+    }
+    return null;
+  };
 
   const registry: Record<string, LoopTool> = {
     getHistory: {
@@ -68,11 +117,14 @@ export async function runHomepageBuild(opts: RunOptions): Promise<HomepageBuildR
         const { sites, totalSitesSeen } = await bridge.getHistory({ daysToAnalyze, maxResults });
         const blockedSites = await readBlockedSites();
         const allowed = sites.filter((site) => !isBlocked(site.domain, blockedSites));
+        const readUrls = collectReadArticleUrls(allowed, now.getTime(), cooldownDays);
+        for (const url of readUrls) blockedRepeatUrls.add(url);
         const digest = buildHistoryDigest(allowed, {
           daysToAnalyze,
           maxResults,
           totalSitesSeen: totalSitesSeen - (sites.length - allowed.length),
-          now: (opts.now ?? new Date()).getTime(),
+          recentScrapedDomains,
+          now: now.getTime(),
         });
         callbacks?.onLog?.(`history: ${digest.sites.length} of ${digest.totalSitesSeen} domains`);
         return digest;
@@ -91,7 +143,11 @@ export async function runHomepageBuild(opts: RunOptions): Promise<HomepageBuildR
         );
         const raw = (await bridge.getBookmarks?.()) ?? [];
         const blockedSites = await readBlockedSites();
-        const digest = buildBookmarkDigest(raw, { maxResults, blockedSites });
+        const digest = buildBookmarkDigest(raw, {
+          maxResults,
+          blockedSites,
+          recentUrls: blockedRepeatUrls,
+        });
         callbacks?.onLog?.(`bookmarks: ${digest.bookmarks.length} of ${digest.totalBookmarksSeen} bookmarks`);
         return digest;
       },
@@ -129,6 +185,8 @@ export async function runHomepageBuild(opts: RunOptions): Promise<HomepageBuildR
             failed.push({ url: page.url, reason: "blocked by the user's settings" });
             continue;
           }
+          const scrapedDomain = domainOfUrl(page.finalUrl ?? page.url);
+          if (scrapedDomain) scrapedDomainsThisRun[scrapedDomain] = nowIso;
           pages.push({
             url: page.url,
             title: page.title,
@@ -149,7 +207,7 @@ export async function runHomepageBuild(opts: RunOptions): Promise<HomepageBuildR
       async run(input) {
         const raw = typeof input.source === "string" ? input.source : "";
         const source = prepareHomepageSource(raw);
-        const error = homepageSourceError(source, baseUrl, apiKey) ?? opts.validateSource?.(source) ?? null;
+        const error = checkSource(source);
         if (error) return { error };
         code = source;
         callbacks?.onPhase?.("writing");
@@ -164,10 +222,14 @@ export async function runHomepageBuild(opts: RunOptions): Promise<HomepageBuildR
     apiKey,
     model,
     systemPrompt: HOMEPAGE_SYSTEM_PROMPT,
-    kickoff: buildKickoffMessage({ now: opts.now ?? new Date(), userSystemPrompt: opts.userSystemPrompt }),
+    kickoff: buildKickoffMessage({
+      now,
+      userSystemPrompt: opts.userSystemPrompt,
+      recentItems: prunedExposure.items,
+    }),
     registry,
     onPlainReply(content) {
-      const action = plainReplyAction(content, baseUrl, apiKey, plainReplyNudges, opts.validateSource);
+      const action = plainReplyAction(content, plainReplyNudges, checkSource);
       if (action.type === "accept") {
         code = action.source;
         callbacks?.onPhase?.("writing");
@@ -186,7 +248,13 @@ export async function runHomepageBuild(opts: RunOptions): Promise<HomepageBuildR
     signal: opts.signal,
   });
   if (code === undefined) throw new Error("the model stopped without submitHomepage");
-  return { code };
+  return {
+    code,
+    exposure: {
+      items: extractLinksFromTsx(code, nowIso),
+      scrapedDomains: scrapedDomainsThisRun,
+    },
+  };
 }
 
 function schemaNumber(schema: ToolInputSchema, key: string, field: string): number {
@@ -208,16 +276,12 @@ const REACT_IMPORT = /(?:from\s*["']react(?:\/[^"']*)?["']|import\s+React\b)/;
 
 function plainReplyAction(
   content: string | null,
-  baseUrl: string,
-  apiKey: string,
   nudgesUsed: number,
-  validateSource?: (source: string) => string | null,
+  checkSource: (source: string) => string | null,
 ): { type: "accept"; source: string } | { type: "nudge"; message: string } | { type: "stop" } {
   const source = prepareHomepageSource(content ?? "");
   const looksLike = looksLikeHomepageSource(source);
-  const error = looksLike
-    ? homepageSourceError(source, baseUrl, apiKey) ?? validateSource?.(source) ?? null
-    : null;
+  const error = looksLike ? checkSource(source) : null;
   if (looksLike && !error) return { type: "accept", source };
   if (nudgesUsed >= MAX_PLAIN_REPLY_NUDGES) return { type: "stop" };
   return { type: "nudge", message: error ? `${error}\n${SUBMIT_NUDGE}` : SUBMIT_NUDGE };

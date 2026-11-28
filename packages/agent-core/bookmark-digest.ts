@@ -1,3 +1,4 @@
+import { normalizeUrl } from "./dedupe";
 import { DEFAULT_BLOCKED_SITES, isAllowedUrl, isIntranetFolderPath, normalizeBlockList } from "./site-filter";
 import type { BookmarkSample, GetBookmarksResult, RawBookmark } from "./types";
 
@@ -8,6 +9,8 @@ const FOLDER_PATH_CAP = 150;
 export interface BuildBookmarkDigestOptions {
   maxResults: number;
   blockedSites?: string[];
+  /** Normalized URLs shown or read recently — skipped first, used as fallback if pool is small. */
+  recentUrls?: ReadonlySet<string>;
   random?: () => number;
 }
 
@@ -25,13 +28,16 @@ export function buildBookmarkDigest(
   const max = Math.max(0, opts.maxResults);
 
   const seenUrls = new Set<string>();
-  const eligible: Array<RawBookmark & { domain: string }> = [];
+  const eligible: Array<RawBookmark & { domain: string; normalizedUrl: string }> = [];
 
   for (const bookmark of bookmarks) {
     const url = bookmark.url.trim();
-    if (!url || seenUrls.has(url)) continue;
+    if (!url) continue;
     if (isIntranetFolderPath(bookmark.folderPath)) continue;
     if (!isAllowedUrl(url, blockedSites)) continue;
+
+    const normalizedUrl = normalizeUrl(url);
+    if (!normalizedUrl || seenUrls.has(normalizedUrl)) continue;
 
     let domain: string;
     try {
@@ -40,11 +46,23 @@ export function buildBookmarkDigest(
       continue;
     }
 
-    seenUrls.add(url);
-    eligible.push({ ...bookmark, url, domain });
+    seenUrls.add(normalizedUrl);
+    eligible.push({ ...bookmark, url, domain, normalizedUrl });
   }
 
-  const sampled = sampleDiverseByDomain(eligible, max, random);
+  const recentUrls = opts.recentUrls;
+  let sampled: Array<RawBookmark & { domain: string; normalizedUrl: string }>;
+  if (recentUrls && recentUrls.size > 0) {
+    const fresh = eligible.filter((item) => !recentUrls.has(item.normalizedUrl));
+    const cooled = eligible.filter((item) => recentUrls.has(item.normalizedUrl));
+    const picked = sampleDiverseByDomain(fresh, max, random);
+    sampled =
+      picked.length < max && cooled.length > 0
+        ? [...picked, ...sampleDiverseByDomain(cooled, max - picked.length, random)]
+        : picked;
+  } else {
+    sampled = sampleDiverseByDomain(eligible, max, random);
+  }
 
   const result: BookmarkSample[] = sampled.map((item) => ({
     title: item.title.trim().slice(0, TITLE_CAP),

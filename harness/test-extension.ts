@@ -203,6 +203,126 @@ try {
     domains.join(", "),
   );
 
+  // ---- 6. cross-edition dedupe + shownHistory persistence (loopback mock API) ----
+  const edition1Source = [
+    'import React from "react";',
+    "export default function PersonalizedHomepage() {",
+    '  return <main><a href="https://news.ycombinator.com/">HN</a><a href="https://news.ycombinator.com/item?id=101">Edition 1 Story</a></main>;',
+    "}",
+  ].join("\n");
+  const edition2DupSource = [
+    'import React from "react";',
+    "export default function PersonalizedHomepage() {",
+    '  return <main><a href="https://news.ycombinator.com/">HN</a><a href="https://news.ycombinator.com/item?id=101">Edition 1 Story</a><a href="https://news.ycombinator.com/item?id=1">Already Read Post</a></main>;',
+    "}",
+  ].join("\n");
+  const edition2FreshSource = [
+    'import React from "react";',
+    "export default function PersonalizedHomepage() {",
+    '  return <main><a href="https://news.ycombinator.com/">HN</a><a href="https://lobste.rs/s/fresh202">Edition 2 Fresh</a></main>;',
+    "}",
+  ].join("\n");
+
+  let mockBuild = 1;
+  let mockTurn = 0;
+  let edition2Kickoff = "";
+  let edition2DupError = "";
+  const mockServer = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const body = (await req.json()) as {
+        messages: Array<{ role: string; tool_call_id?: string; content?: string }>;
+      };
+      mockTurn += 1;
+      if (mockBuild === 1) {
+        const call =
+          mockTurn === 1
+            ? { id: "e1-h", name: "getHistory", arguments: "{}" }
+            : { id: "e1-s", name: "submitHomepage", arguments: JSON.stringify({ source: edition1Source }) };
+        return Response.json({
+          choices: [{ message: { content: null, tool_calls: [{ id: call.id, type: "function", function: { name: call.name, arguments: call.arguments } }] } }],
+        });
+      }
+      if (mockTurn === 1) {
+        edition2Kickoff = body.messages.find((m) => m.role === "user")?.content ?? "";
+      }
+      if (mockTurn === 3) {
+        edition2DupError = body.messages.find((m) => m.tool_call_id === "e2-dup")?.content ?? "";
+      }
+      const call =
+        mockTurn === 1
+          ? { id: "e2-h", name: "getHistory", arguments: "{}" }
+          : mockTurn === 2
+            ? { id: "e2-dup", name: "submitHomepage", arguments: JSON.stringify({ source: edition2DupSource }) }
+            : { id: "e2-ok", name: "submitHomepage", arguments: JSON.stringify({ source: edition2FreshSource }) };
+      return Response.json({
+        choices: [{ message: { content: null, tool_calls: [{ id: call.id, type: "function", function: { name: call.name, arguments: call.arguments } }] } }],
+      });
+    },
+  });
+
+  const runBuildToCompletion = () =>
+    page.evaluate<string>(`
+      new Promise((resolve, reject) => {
+        const port = chrome.runtime.connect({ name: "homepage-agent" });
+        const timer = setTimeout(() => { port.disconnect(); reject(new Error("build timeout")); }, 15000);
+        port.onMessage.addListener((m) => {
+          if (m.kind === "done") { clearTimeout(timer); port.disconnect(); resolve(m.code); }
+          if (m.kind === "error") { clearTimeout(timer); port.disconnect(); reject(new Error(m.message)); }
+        });
+        port.postMessage({ kind: "startBuild" });
+      })
+    `);
+
+  try {
+    await page.evaluate(`
+      chrome.storage.local.set({
+        baseUrl: ${JSON.stringify(`http://127.0.0.1:${mockServer.port}/v1`)},
+        apiKey: "local-mock-key",
+        model: "mock-model",
+      })
+    `);
+
+    const code1 = await runBuildToCompletion();
+    const ledgerAfter1 = await page.evaluate<{ items: Array<{ url: string }> }>(
+      `(async () => (await chrome.storage.local.get("shownHistory")).shownHistory)()`,
+    );
+    check(
+      "edition 1 persists shownHistory to chrome.storage.local",
+      code1.includes("item?id=101") &&
+        Boolean(ledgerAfter1?.items?.some((it) => it.url === "https://news.ycombinator.com/item?id=101")),
+      ledgerAfter1?.items?.map((it) => it.url).join(", "),
+    );
+
+    mockBuild = 2;
+    mockTurn = 0;
+    const code2 = await runBuildToCompletion();
+    const ledgerAfter2 = await page.evaluate<{ items: Array<{ url: string }> }>(
+      `(async () => (await chrome.storage.local.get("shownHistory")).shownHistory)()`,
+    );
+
+    check(
+      "edition 2 kickoff includes edition 1 shown links",
+      edition2Kickoff.includes("https://news.ycombinator.com/item?id=101"),
+    );
+    check(
+      "edition 2 rejects both previously shown link and history-read article",
+      edition2DupError.includes("https://news.ycombinator.com/item?id=101") &&
+        edition2DupError.includes("https://news.ycombinator.com/item?id=1"),
+    );
+    check(
+      "edition 2 replaces duplicates cleanly (0 overlap with edition 1)",
+      code2.includes("https://lobste.rs/s/fresh202") &&
+        !code2.includes("item?id=101") &&
+        !code2.includes("item?id=1") &&
+        Boolean(ledgerAfter2?.items?.some((it) => it.url === "https://lobste.rs/s/fresh202")),
+      ledgerAfter2?.items?.map((it) => it.url).join(", "),
+    );
+  } finally {
+    mockServer.stop(true);
+  }
+
   page.close();
   browser.close();
 } catch (err) {

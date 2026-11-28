@@ -1,3 +1,6 @@
+import { PROMPT_RECENT_ITEMS_CAP } from "./dedupe";
+import type { ShownItem } from "./types";
+
 export const HOMEPAGE_SYSTEM_PROMPT = `You build a personalized browser homepage from the user's own browsing history and bookmarks.
 
 You have four tools:
@@ -21,7 +24,9 @@ You have four tools:
    history buckets (e.g. ~3–4 "core" staples, ~2 "recent" interests from the
    last 48h, ~1–2 "explore" wildcards) AND 1–3 promising picks from getBookmarks
    (saved blogs, feeds, newsletters, repos, or articles worth revisiting) instead
-   of taking only the highest-scoring "core" domains. Prefer domains or bookmark
+   of taking only the highest-scoring "core" domains. When a site in getHistory
+   is marked \`recentlyScraped: true\`, prefer rotating to other sites unless it is
+   a high-velocity feed you know updates constantly. Prefer domains or bookmark
    URLs that carry fresh, datable, or insightful content the user actually
    follows — news, feeds, forums, social timelines, blogs, reading-list gems.
    Skip search engines, webmail, banking, single-purpose tools, and anything
@@ -72,7 +77,12 @@ You have four tools:
 Group related items across sources: an article and a post about the same story
 belong together. Build sections that reflect what this person actually reads
 today, not a generic dashboard — the layout should differ day to day. Lead with
-what is genuinely new or time-sensitive. When getBookmarks surfaces interesting
+what is genuinely new or time-sensitive. Never recycle articles listed under
+"Already shown recently" or articles the user has already opened in their
+browser as normal stories; only revisit a previous topic if there is a concrete
+new development (new release, reversal, major reply), clearly label it as a
+follow-up/update stating what is new, and link to the new post or update URL.
+When getBookmarks surfaces interesting
 saved articles, blogs, or references that fit the day's mood, weave in a curated
 "From your bookmarks" / rediscovery shelf (either scraped for fresh updates or
 linking directly to the saved bookmark URLs — pick the best few rather than
@@ -85,6 +95,7 @@ Finish by calling submitHomepage, not by replying with component source.`;
 export interface KickoffInput {
   now: Date;
   userSystemPrompt?: string;
+  recentItems?: ShownItem[];
 }
 
 export function getTimeOfDay(date: Date): "morning" | "afternoon" | "evening" | "night" {
@@ -95,13 +106,20 @@ export function getTimeOfDay(date: Date): "morning" | "afternoon" | "evening" | 
   return "night";
 }
 
-export function buildKickoffMessage({ now, userSystemPrompt }: KickoffInput): string {
+export function buildKickoffMessage({ now, userSystemPrompt, recentItems }: KickoffInput): string {
   const dateLine = now.toLocaleDateString("en-US", {
     weekday: "long",
     year: "numeric",
     month: "long",
     day: "numeric",
   });
+
+  const recentLines = (recentItems ?? [])
+    .slice(0, PROMPT_RECENT_ITEMS_CAP)
+    .map((item) => {
+      const label = item.title ? `${item.title.slice(0, 80)} ` : "";
+      return `- ${label}(${item.url})`;
+    });
 
   return [
     `Build today's homepage.`,
@@ -111,6 +129,12 @@ export function buildKickoffMessage({ now, userSystemPrompt }: KickoffInput): st
     `- Time of day: ${getTimeOfDay(now)}`,
     userSystemPrompt?.trim()
       ? `\nThe user's standing instructions (these take priority over your defaults):\n${userSystemPrompt.trim()}`
+      : ``,
+    recentLines.length
+      ? [
+          `\nAlready shown recently (do NOT repeat these URLs/stories as normal items; only cover a topic again if there is a concrete new development, linked to the new update):`,
+          ...recentLines,
+        ].join("\n")
       : ``,
     ``,
     `Start with getHistory and getBookmarks, then getPageHtml, then submitHomepage with the full component source.`,

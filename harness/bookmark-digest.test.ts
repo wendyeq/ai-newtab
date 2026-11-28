@@ -123,6 +123,38 @@ describe("buildBookmarkDigest", () => {
     expect(digest.bookmarks).toHaveLength(3);
     expect(digest.totalBookmarksSeen).toBe(4);
   });
+
+  test("skips recently shown bookmarks first and falls back when fresh pool is smaller than maxResults", () => {
+    const raw: RawBookmark[] = [
+      bm("Shown 1", "https://a.example.com/post-1"),
+      bm("Shown 2", "https://b.example.com/post-2"),
+      bm("Fresh 1", "https://c.example.com/post-3"),
+      bm("Fresh 2", "https://d.example.com/post-4"),
+    ];
+    const recentUrls = new Set(["https://a.example.com/post-1", "https://b.example.com/post-2"]);
+
+    const strictFresh = buildBookmarkDigest(raw, {
+      maxResults: 2,
+      blockedSites: [],
+      recentUrls,
+      random: () => 0.2,
+    });
+    expect(strictFresh.bookmarks.map((b) => b.url).sort()).toEqual([
+      "https://c.example.com/post-3",
+      "https://d.example.com/post-4",
+    ]);
+
+    const withFallback = buildBookmarkDigest(raw, {
+      maxResults: 3,
+      blockedSites: [],
+      recentUrls,
+      random: () => 0.2,
+    });
+    expect(withFallback.bookmarks).toHaveLength(3);
+    expect(withFallback.totalBookmarksSeen).toBe(4);
+    expect(withFallback.bookmarks.map((b) => b.url)).toContain("https://c.example.com/post-3");
+    expect(withFallback.bookmarks.map((b) => b.url)).toContain("https://d.example.com/post-4");
+  });
 });
 
 describe("orchestrator getBookmarks tool", () => {
