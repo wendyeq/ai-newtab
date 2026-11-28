@@ -137,6 +137,53 @@ describe("buildHistoryDigest", () => {
     // ~4 chars/token: a few thousand tokens, not millions.
     expect(JSON.stringify(digest).length).toBeLessThan(40_000);
   });
+
+  test("tags recentlyScraped domains and rotates explore bucket away from them", () => {
+    const now = 1_700_000_000_000;
+    const hourMs = 60 * 60 * 1000;
+    const pool = [
+      ...Array.from({ length: 4 }, (_, i) => ({
+        domain: `core-${i}.example.com`,
+        totalVisits: 100 - i,
+        uniquePages: 20,
+        lastVisitTime: now - 2 * hourMs,
+        averageVisitsPerDay: 5,
+        titles: [`Core ${i}`],
+        urls: [`https://core-${i}.example.com`],
+        relevanceScore: 0.95 - i * 0.02,
+      })),
+      ...Array.from({ length: 6 }, (_, i) => ({
+        domain: `exp-${i}.example.com`,
+        totalVisits: 20 - i,
+        uniquePages: 5,
+        lastVisitTime: now - (80 + i) * hourMs,
+        averageVisitsPerDay: 1,
+        titles: [`Exp ${i}`],
+        urls: [`https://exp-${i}.example.com`],
+        relevanceScore: 0.5 - i * 0.02,
+      })),
+    ];
+
+    const cooled = new Set(["core-0.example.com", "exp-0.example.com", "exp-1.example.com", "exp-2.example.com"]);
+    const digest = buildHistoryDigest(pool, {
+      daysToAnalyze: 14,
+      maxResults: 6,
+      recentScrapedDomains: cooled,
+      now,
+      random: () => 0,
+    });
+
+    const core0 = digest.sites.find((s) => s.domain === "core-0.example.com");
+    const core1 = digest.sites.find((s) => s.domain === "core-1.example.com");
+    expect(core0?.recentlyScraped).toBe(true);
+    expect(core1?.recentlyScraped).toBeUndefined();
+
+    const exploreDomains = digest.sites.filter((s) => s.bucket === "explore").map((s) => s.domain);
+    expect(exploreDomains).toHaveLength(2);
+    for (const d of exploreDomains) {
+      expect(cooled.has(d)).toBe(false);
+    }
+  });
 });
 
 describe("slugifyUrl", () => {

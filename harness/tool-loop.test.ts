@@ -586,3 +586,141 @@ test("nudges with validateSource error when plain reply contains uncompilable so
     server.stop(true);
   }
 });
+
+test("rejects repeated shown/read article links until replaced, while exempting site roots", async () => {
+  const withDup = [
+    'import React from "react";',
+    "export default function PersonalizedHomepage() {",
+    '  return <main><a href="https://news.ycombinator.com/">HN</a><a href="https://news.ycombinator.com/item?id=old&utm_source=x">Old</a><a href="https://blog.example.com/already-read">Read</a></main>;',
+    "}",
+  ].join("\n");
+  const withFresh = [
+    'import React from "react";',
+    "export default function PersonalizedHomepage() {",
+    '  return <main><a href="https://news.ycombinator.com/">HN</a><a href="https://news.ycombinator.com/item?id=fresh">Fresh Story</a></main>;',
+    "}",
+  ].join("\n");
+
+  const now = new Date("2026-11-28T12:00:00.000Z");
+  const { server, bodies, base } = serve((_request, hits) => {
+    const call =
+      hits === 1
+        ? { id: "h-1", type: "function" as const, function: { name: "getHistory", arguments: "{}" } }
+        : hits === 2
+          ? submitCall(withDup, "dup-sub")
+          : submitCall(withFresh, "ok-sub");
+    return Response.json({ choices: [{ message: { content: null, tool_calls: [call] } }] });
+  });
+
+  try {
+    const result = await runHomepageBuild({
+      baseUrl: `${base}/v1`,
+      apiKey,
+      model: "test-model",
+      now,
+      recentExposure: {
+        items: [
+          {
+            url: "https://news.ycombinator.com/item?id=old",
+            title: "Old Story",
+            domain: "news.ycombinator.com",
+            shownAt: "2026-11-27T12:00:00.000Z",
+          },
+        ],
+        scrapedDomains: {},
+      },
+      bridge: bridge({
+        async getHistory() {
+          return {
+            totalSitesSeen: 2,
+            sites: [
+              {
+                domain: "news.ycombinator.com",
+                totalVisits: 50,
+                uniquePages: 2,
+                lastVisitTime: now.getTime() - 3600_000,
+                averageVisitsPerDay: 5,
+                titles: ["HN"],
+                urls: ["https://news.ycombinator.com/"],
+                recentUrls: ["https://news.ycombinator.com/"],
+                relevanceScore: 0.9,
+              },
+              {
+                domain: "blog.example.com",
+                totalVisits: 10,
+                uniquePages: 2,
+                lastVisitTime: now.getTime() - 3600_000,
+                averageVisitsPerDay: 1,
+                titles: ["Already Read"],
+                urls: ["https://blog.example.com/already-read"],
+                recentUrls: ["https://blog.example.com/already-read"],
+                relevanceScore: 0.7,
+              },
+            ],
+          };
+        },
+      }),
+    });
+
+    expect(result.code).toBe(withFresh);
+    expect(result.exposure.items.map((it) => it.url)).toEqual(["https://news.ycombinator.com/item?id=fresh"]);
+
+    // Kickoff message carries recently shown item list
+    const kickoff = bodies[0]!.messages.find((m) => m.role === "user")?.content ?? "";
+    expect(kickoff).toContain("Already shown recently");
+    expect(kickoff).toContain("https://news.ycombinator.com/item?id=old");
+
+    // Duplicate submission was rejected with both repeated URLs, while HN root was NOT flagged
+    const dupReply = bodies[2]!.messages.find((m) => m.tool_call_id === "dup-sub")?.content ?? "";
+    expect(dupReply).toContain("https://news.ycombinator.com/item?id=old");
+    expect(dupReply).toContain("https://blog.example.com/already-read");
+    expect(dupReply).not.toContain("(https://news.ycombinator.com/)");
+  } finally {
+    server.stop(true);
+  }
+});
+
+test("accepts repeated links after maxDuplicateRejections (2) with a log note so the loop cannot stall", async () => {
+  const stubborn = [
+    'import React from "react";',
+    "export default function PersonalizedHomepage() {",
+    '  return <main><a href="https://example.com/repeat-me">Repeat</a></main>;',
+    "}",
+  ].join("\n");
+  const now = new Date("2026-11-28T12:00:00.000Z");
+  const logs: string[] = [];
+  const { server, seen, base } = serve((_request, hits) =>
+    Response.json({
+      choices: [{ message: { content: null, tool_calls: [submitCall(stubborn, `s-${hits}`)] } }],
+    }),
+  );
+
+  try {
+    const result = await runHomepageBuild({
+      baseUrl: `${base}/v1`,
+      apiKey,
+      model: "test-model",
+      now,
+      recentExposure: {
+        items: [
+          {
+            url: "https://example.com/repeat-me",
+            title: "Repeat",
+            domain: "example.com",
+            shownAt: "2026-11-27T12:00:00.000Z",
+          },
+        ],
+        scrapedDomains: {},
+      },
+      bridge: bridge(),
+      callbacks: { onLog: (line) => logs.push(line) },
+    });
+
+    expect(result.code).toBe(stubborn);
+    // Attempt 1 rejected, attempt 2 rejected, attempt 3 accepted
+    expect(seen).toHaveLength(3);
+    expect(logs.some((l) => l.includes("dedupe: accepted"))).toBe(true);
+  } finally {
+    server.stop(true);
+  }
+});

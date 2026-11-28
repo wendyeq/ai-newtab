@@ -1,4 +1,10 @@
-import { credentialNeedle, runHomepageBuild, type RunPhase } from "@homepage/agent-core";
+import {
+  credentialNeedle,
+  mergeShownHistory,
+  pruneShownHistory,
+  runHomepageBuild,
+  type RunPhase,
+} from "@homepage/agent-core";
 import { REBUILD_AFTER_HOURS, shouldAutoRebuild } from "./auto-rebuild";
 import { browserBridge } from "./browser-bridge";
 import {
@@ -18,8 +24,10 @@ import {
   loadBuildFailure,
   loadHomepage,
   loadSettings,
+  loadShownHistory,
   saveBuildFailure,
   saveHomepage,
+  saveShownHistory,
 } from "./storage";
 import { validateHomepageTsx } from "./transpile";
 
@@ -185,6 +193,8 @@ export class BuildManager {
       this.startKeepalive();
       console.log("[BuildManager] build started");
       armProxyProbe(baseUrl);
+      const shownHistory = await loadShownHistory();
+      const now = new Date();
 
       const result = await runHomepageBuild({
         baseUrl,
@@ -192,6 +202,8 @@ export class BuildManager {
         model,
         bridge: browserBridge,
         userSystemPrompt: systemPrompt,
+        recentExposure: pruneShownHistory(shownHistory, now),
+        now,
         blockedSites: async () => (await loadSettings()).blockedSites,
         validateSource: validateHomepageTsx,
         signal: this.controller.signal,
@@ -204,6 +216,7 @@ export class BuildManager {
 
       // Persist the raw TSX; the page transpiles it for preview.
       await saveHomepage(result.code);
+      await saveShownHistory(mergeShownHistory(shownHistory, result.exposure, now));
       await this.clearFailureNotice();
 
       this.state = { ...this.state, running: false, phase: "done" };

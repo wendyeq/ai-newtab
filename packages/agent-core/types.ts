@@ -18,6 +18,8 @@ export interface SiteDigest {
   lastVisit: string;
   score: number;
   bucket?: SiteBucket;
+  /** True when this domain was already scraped recently, to encourage rotation. */
+  recentlyScraped?: boolean;
   /** Capped. `urls[]` is dropped entirely. */
   sampleTitles: string[];
 }
@@ -68,6 +70,8 @@ export interface RawSiteMetadata {
   averageVisitsPerDay: number;
   titles: string[];
   urls: string[];
+  /** Optional subset of `urls` visited within the recent read-dedupe window (e.g. 7d). */
+  recentUrls?: string[];
   relevanceScore: number;
 }
 
@@ -115,6 +119,27 @@ export interface RunCallbacks {
   onLog?(line: string): void;
 }
 
+/** One article/link previously featured on a generated homepage. */
+export interface ShownItem {
+  /** Normalized URL (tracking params, hash, trailing slash stripped) — dedupe key. */
+  url: string;
+  /** Visible link text or heading when shown, used for prompt context. */
+  title: string;
+  /** Normalized hostname without leading www. */
+  domain: string;
+  /** ISO 8601 timestamp when shown. */
+  shownAt: string;
+}
+
+/** Rolling local ledger of what recent homepages already showed and scraped. */
+export interface ShownLedger {
+  items: ShownItem[];
+  /** Normalized domain -> ISO 8601 timestamp of last scrape. */
+  scrapedDomains: Record<string, string>;
+}
+
 export interface HomepageBuildResult {
   code: string;
+  /** Newly exposed links and scraped domains from this build, ready to merge into storage. */
+  exposure: ShownLedger;
 }

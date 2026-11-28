@@ -1,4 +1,4 @@
-import { DEFAULT_BLOCKED_SITES } from "@homepage/agent-core";
+import { DEFAULT_BLOCKED_SITES, emptyShownLedger, type ShownLedger } from "@homepage/agent-core";
 
 /**
  * Everything the extension persists, in one place. All of it lives in
@@ -31,6 +31,8 @@ export const KEYS = {
   tidyUndo: "tidyUndo",
   /** Last tidy-run failure, cleared on the next successful run. */
   tidyFailure: "tidyFailure",
+  /** Rolling 7-day ledger of links shown on recent homepages and scraped domains. */
+  shownHistory: "shownHistory",
 } as const;
 
 /** Stable id so a new failure replaces the previous notification instead of stacking. */
@@ -127,4 +129,16 @@ export async function saveBuildFailure(failure: BuildFailure): Promise<void> {
 
 export async function clearBuildFailure(): Promise<void> {
   await extensionStore.remove(KEYS.lastBuildFailure);
+}
+
+export async function loadShownHistory(): Promise<ShownLedger> {
+  const stored = await extensionStore.get<ShownLedger>(KEYS.shownHistory);
+  if (!stored || !Array.isArray(stored.items) || typeof stored.scrapedDomains !== "object" || !stored.scrapedDomains) {
+    return emptyShownLedger();
+  }
+  return stored;
+}
+
+export async function saveShownHistory(ledger: ShownLedger): Promise<void> {
+  await extensionStore.set(KEYS.shownHistory, ledger);
 }

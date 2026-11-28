@@ -8,6 +8,8 @@ export interface BuildHistoryDigestOptions {
   daysToAnalyze: number;
   maxResults: number;
   totalSitesSeen?: number;
+  /** Domains scraped in a recent edition — deprioritized in rotation and tagged in digest. */
+  recentScrapedDomains?: ReadonlySet<string>;
   now?: number;
   random?: () => number;
 }
@@ -32,15 +34,20 @@ export function buildHistoryDigest(
   const ranked = [...sites].sort((a, b) => b.relevanceScore - a.relevanceScore);
   const selected = selectBucketedSites(ranked, opts);
 
-  const digest: SiteDigest[] = selected.map(({ site, bucket }) => ({
-    domain: site.domain,
-    visits: site.totalVisits,
-    pages: site.uniquePages,
-    lastVisit: new Date(site.lastVisitTime).toISOString(),
-    score: Number(site.relevanceScore.toFixed(3)),
-    bucket,
-    sampleTitles: site.titles.slice(0, DEFAULTS.sampleTitles),
-  }));
+  const recentScraped = opts.recentScrapedDomains;
+  const digest: SiteDigest[] = selected.map(({ site, bucket }) => {
+    const entry: SiteDigest = {
+      domain: site.domain,
+      visits: site.totalVisits,
+      pages: site.uniquePages,
+      lastVisit: new Date(site.lastVisitTime).toISOString(),
+      score: Number(site.relevanceScore.toFixed(3)),
+      bucket,
+      sampleTitles: site.titles.slice(0, DEFAULTS.sampleTitles),
+    };
+    if (recentScraped?.has(site.domain)) entry.recentlyScraped = true;
+    return entry;
+  });
 
   return {
     windowDays: opts.daysToAnalyze,
@@ -83,10 +90,16 @@ function selectBucketedSites(
     used.add(site.domain);
   }
 
+  const cooledDomains = opts.recentScrapedDomains;
   const recentCandidates = ranked
     .slice(coreCount)
     .filter((site) => site.lastVisitTime >= recentCutoff)
-    .sort((a, b) => b.lastVisitTime - a.lastVisitTime || b.relevanceScore - a.relevanceScore);
+    .sort((a, b) => {
+      const aCool = cooledDomains?.has(a.domain) ? 1 : 0;
+      const bCool = cooledDomains?.has(b.domain) ? 1 : 0;
+      if (aCool !== bCool) return aCool - bCool;
+      return b.lastVisitTime - a.lastVisitTime || b.relevanceScore - a.relevanceScore;
+    });
 
   for (const site of recentCandidates.slice(0, recentTarget)) {
     picked.push({ site, bucket: "recent" });
@@ -96,10 +109,16 @@ function selectBucketedSites(
   const remainingSlots = max - picked.length;
   if (remainingSlots > 0) {
     const explorePoolSize = Math.max(remainingSlots * EXPLORE_POOL_MULTIPLIER, max);
-    const exploreCandidates = ranked
+    const allExplore = ranked
       .slice(coreCount)
-      .filter((site) => !used.has(site.domain))
-      .slice(0, explorePoolSize);
+      .filter((site) => !used.has(site.domain));
+    const freshExplore =
+      cooledDomains && cooledDomains.size > 0
+        ? allExplore.filter((site) => !cooledDomains.has(site.domain))
+        : allExplore;
+    const exploreCandidates = (
+      freshExplore.length >= remainingSlots ? freshExplore : allExplore
+    ).slice(0, explorePoolSize);
 
     for (const site of sampleWithoutReplacement(exploreCandidates, remainingSlots, random)) {
       picked.push({ site, bucket: "explore" });
