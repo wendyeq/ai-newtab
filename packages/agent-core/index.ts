@@ -1,5 +1,6 @@
 export * from "./types";
 export * from "./schemas";
+export * from "./dedupe";
 export * from "./history-digest";
 export * from "./bookmark-digest";
 export * from "./prompt";

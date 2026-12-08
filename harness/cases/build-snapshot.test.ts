@@ -67,7 +67,8 @@ test("a new worker clears a running snapshot when no build is active", async () 
   await manager.tick();
   const stored = mem.get("buildSnapshot") as BuildState;
   expect(stored.running).toBe(false);
-  expect(stored.phase).toBeNull();
+  expect(stored.phase).toBe("error");
+  expect(stored.error).toContain("stopped before it finished");
   expect(messages.some((message) => message.kind === "snapshot" && message.state?.running === false)).toBe(true);
 });
 

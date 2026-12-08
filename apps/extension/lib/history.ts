@@ -1,4 +1,4 @@
-import type { RawSiteMetadata } from "@homepage/agent-core";
+import { DEFAULT_COOLDOWN_DAYS, type RawSiteMetadata } from "@homepage/agent-core";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Domains seen fewer times than this are noise, not interests. */
@@ -31,6 +31,7 @@ function groupByDomain(
   days: number,
 ): RawSiteMetadata[] {
   const byDomain = new Map<string, RawSiteMetadata>();
+  const recentReadCutoff = Date.now() - DEFAULT_COOLDOWN_DAYS * DAY_MS;
 
   for (const item of items) {
     if (!item.url) continue;
@@ -53,6 +54,7 @@ function groupByDomain(
         averageVisitsPerDay: 0,
         titles: [],
         urls: [],
+        recentUrls: [],
         relevanceScore: 0,
       };
       byDomain.set(domain, site);
@@ -63,6 +65,14 @@ function groupByDomain(
       site.urls.push(item.url);
       site.uniquePages++;
       if (item.title && !site.titles.includes(item.title)) site.titles.push(item.title);
+    }
+    if (
+      item.lastVisitTime &&
+      item.lastVisitTime >= recentReadCutoff &&
+      site.recentUrls &&
+      !site.recentUrls.includes(item.url)
+    ) {
+      site.recentUrls.push(item.url);
     }
     if (item.lastVisitTime && item.lastVisitTime > site.lastVisitTime) {
       site.lastVisitTime = item.lastVisitTime;
