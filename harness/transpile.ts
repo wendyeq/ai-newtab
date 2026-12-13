@@ -4,11 +4,7 @@ export type CompileResult =
   | { ok: true; code: string }
   | { ok: false; error: string };
 
-/**
- * Turn the agent's TSX into CommonJS the sandbox page can evaluate.
- * Never falls back to raw TSX — uncompiled `import` statements fail inside
- * the sandbox's `new Function` with a misleading module error.
- */
+/** Legacy TSX fixtures only. The extension no longer ships a compiler. */
 export function compileHomepage(tsx: string): CompileResult {
   try {
     const code = transform(tsx, { transforms: ["typescript", "imports", "jsx"] }).code.replace(

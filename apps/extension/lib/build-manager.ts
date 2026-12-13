@@ -1,11 +1,22 @@
 import {
-  credentialNeedle,
+  domainOfUrl,
+  homepageChat,
+  hasChatBudget,
+  isSiteRootUrl,
+  normalizeBlockList,
+  normalizeUrl,
+  RequestFailure,
   mergeShownHistory,
   pruneShownHistory,
-  runHomepageBuild,
+  collectSources,
+  curate,
+  design,
+  safeUrl,
+  stories,
+  type Edition,
   type RunPhase,
 } from "@homepage/agent-core";
-import { REBUILD_AFTER_HOURS, shouldAutoRebuild } from "./auto-rebuild";
+import { nextRetryAt, shouldAutoRebuild } from "./auto-rebuild";
 import { browserBridge } from "./browser-bridge";
 import {
   INITIAL_BUILD_STATE,
@@ -21,15 +32,16 @@ import {
   KEYS,
   clearBuildFailure,
   extensionStore,
-  loadBuildFailure,
   loadHomepage,
   loadSettings,
   loadShownHistory,
   saveBuildFailure,
-  saveHomepage,
-  saveShownHistory,
+  loadEditions,
+  settingsRevision,
+  incrementOutcome,
+  type Outcome,
+  type Recovery,
 } from "./storage";
-import { validateHomepageTsx } from "./transpile";
 
 type Port = Parameters<Parameters<typeof browser.runtime.onConnect.addListener>[0]>[0];
 
@@ -45,7 +57,7 @@ const SNAPSHOT_THROTTLE_MS = 2_000;
 const NARRATION_STORAGE_CAP = 2_000;
 
 /**
- * Owns the single build. Runs `runHomepageBuild` in the worker, holds live state,
+ * Owns the single build. Runs the staged pipeline in the worker, holds live state,
  * enforces a single-flight lock, broadcasts progress to every connected tab,
  * and mirrors a throttled snapshot to storage.
  *
@@ -75,7 +87,15 @@ export class BuildManager {
         this.send(port, { kind: "snapshot", state: this.state });
         break;
       case "startBuild":
-        void this.startBuild();
+        void this.startBuild(msg.redesign);
+        break;
+      case "opened":
+        if (["openedCurrent", "openedPrevious", "openedEmpty"].includes(msg.outcome)) this.count(msg.outcome);
+        break;
+      case "confirm":
+        this.publications = this.publications
+          .then(() => this.confirm(msg.version, msg.creative))
+          .catch(() => this.onLog("Could not publish edition"));
         break;
       case "cancel":
         this.cancel();
@@ -98,143 +118,270 @@ export class BuildManager {
 
   // ---- heartbeat -----------------------------------------------------------
 
-  async tick() {
-    if (this.running) {
-      // A run is live but the worker may have just woken; make sure the
-      // self-keepalive is ticking so the active turn stays warm.
-      this.startKeepalive();
-      return;
-    }
+  private ticking = false;
+  private publications = Promise.resolve();
 
-    const interrupted = await this.clearStaleRunningSnapshot();
-    await this.surfaceStoredError();
-    const started = await this.maybeAutoRebuild();
-    if (interrupted && !started) {
-      const settings = await loadSettings();
-      const willRetry = settings.autoRebuild && Boolean(settings.baseUrl && settings.apiKey && settings.model);
-      const message = willRetry
-        ? "The build stopped before it finished. It will retry " +
-          REBUILD_AFTER_HOURS +
-          " hours after it started. Rebuild now if you want it sooner."
-        : "The build stopped before it finished. Automatic rebuild is off, so it stays stopped until you rebuild.";
-      await this.recordFailure(message, {
-        stampAttempt: false,
-        title: "Homepage build stopped",
-        needsAttention: false,
-      });
-    }
-  }
-
-  /** True when a rebuild was started. */
-  private async maybeAutoRebuild(): Promise<boolean> {
-    const [settings, homepage, lastAttempt] = await Promise.all([
-      loadSettings(),
-      loadHomepage(),
-      extensionStore.get<string>(KEYS.lastAutoBuildAttempt),
-    ]);
-    const now = new Date();
-
-    if (
-      !shouldAutoRebuild({
-        enabled: settings.autoRebuild,
-        hasApiKey: Boolean(settings.baseUrl && settings.apiKey && settings.model),
-        isRunning: this.running,
-        lastBuildTimestamp: homepage?.timestamp,
-        lastAutoAttemptTimestamp: lastAttempt,
-        now,
+  private count(outcome: Outcome) {
+    this.publications = this.publications
+      .then(async () => {
+        await extensionStore.set(KEYS.metrics, await incrementOutcome(outcome));
       })
-    ) {
-      return false;
-    }
-
-    // Stamp the attempt before starting. A killed worker never reaches the
-    // failure path, and this stops the next heartbeat from starting another one
-    // before 6 hours have passed.
-    await extensionStore.set(KEYS.lastAutoBuildAttempt, now.toISOString());
-    void this.startBuild();
-    return true;
+      .catch(() => this.onLog("Local counters unavailable"));
   }
 
-  // ---- the build -----------------------------------------------------------
-
-  async startBuild() {
-    if (this.running) {
-      console.log("[BuildManager] startBuild ignored — a build is already running");
-      return; // single-flight: a second start just attaches.
+  private async confirm(version: string, creative: boolean) {
+    const { candidate, active } = await loadEditions();
+    if (!candidate || candidate.version !== version) return;
+    const settings = await loadSettings();
+    const blocked = normalizeBlockList(settings.blockedSites);
+    if (!stories(candidate).every((s) => safeUrl(s.url, blocked))) return;
+    const writes: Record<string, unknown> = {
+      [KEYS.active]: creative ? candidate : { ...candidate, layout: undefined },
+      [KEYS.candidate]: null,
+    };
+    if (active?.editionId !== candidate.editionId) {
+      const now = new Date();
+      writes[KEYS.metrics] = await incrementOutcome(creative ? "creative" : "simple");
+      const items = stories(candidate).flatMap((s) => {
+        const url = normalizeUrl(s.url);
+        return url && !isSiteRootUrl(url)
+          ? [{ url, domain: domainOfUrl(url)!, title: s.title, shownAt: now.toISOString() }]
+          : [];
+      });
+      writes[KEYS.shownHistory] = mergeShownHistory(
+        await loadShownHistory(),
+        { items, scrapedDomains: candidate.scrapedDomains },
+        now,
+      );
+      if (active) writes[KEYS.previous] = active;
+    } else if (creative) {
+      writes[KEYS.metrics] = await incrementOutcome("redesigned");
     }
+    await browser.storage.local.set(writes);
+  }
 
-    // Claim the lock before the first await. On wake, tick() fires from several
-    // listeners at once (top level, onStartup, onInstalled, the alarm); if the
-    // lock waited for loadSettings, each of them would start its own build.
+  private queueCandidate(edition: Edition) {
+    const pending = this.publications.then(() => extensionStore.set(KEYS.candidate, edition));
+    this.publications = pending.catch(() => {});
+    return pending;
+  }
+
+  async tick() {
+    if (this.running || this.ticking) return;
+    this.ticking = true;
+    try {
+      const interrupted = await this.clearStaleRunningSnapshot();
+      const [settings, legacy, { active, candidate }, lastAttempt, recovery] = await Promise.all([
+        loadSettings(),
+        loadHomepage(),
+        loadEditions(),
+        extensionStore.get<string>(KEYS.lastAutoBuildAttempt),
+        extensionStore.get<Recovery>(KEYS.recovery),
+      ]);
+      const revision = await settingsRevision(settings);
+      if (this.running) return;
+      const now = Date.now();
+      const timestamp = candidate?.generatedAt ?? active?.generatedAt ?? legacy?.timestamp;
+      const enabled =
+        settings.autoRebuild && !!timestamp && !!(settings.baseUrl && settings.apiKey && settings.model);
+      let resume = recovery;
+      if (resume && resume.revision !== revision) {
+        await extensionStore.remove(KEYS.recovery);
+        resume = undefined;
+      }
+
+      if (resume && resume.expiresAt <= now && resume.selection) {
+        resume = { ...resume, selection: undefined };
+        await extensionStore.set(KEYS.recovery, resume);
+      }
+      if (resume?.paused) return;
+      if (interrupted && !resume?.nextRetryAt) {
+        const retryAt =
+          (enabled || (settings.autoRebuild && resume?.edition)) &&
+          resume &&
+          (!resume.budget || hasChatBudget(resume.budget))
+            ? nextRetryAt(resume.attempts, !!resume.edition, now)
+            : undefined;
+        if (resume) {
+          if (
+            resume.edition &&
+            active?.editionId !== resume.edition.editionId &&
+            candidate?.editionId !== resume.edition.editionId
+          ) {
+            const draft = resume.edition;
+            await this.queueCandidate(draft);
+            this.count("updated");
+            this.broadcast({ kind: "done", redesign: false });
+          }
+          await extensionStore.set(KEYS.recovery, { ...resume, nextRetryAt: retryAt });
+        }
+        if (!retryAt && !resume?.edition) this.count("contentFailed");
+        await this.recordFailure("The build stopped before it finished.", {
+          needsAttention: !retryAt,
+          retryAt,
+          stampAttempt: !resume?.edition,
+          layout: !!resume?.edition,
+        });
+        return;
+      }
+      if (!enabled) return;
+      if (resume?.nextRetryAt) {
+        if (now >= resume.nextRetryAt) void this.startBuild(false, true);
+        return;
+      }
+      if (
+        shouldAutoRebuild({
+          enabled,
+          hasApiKey: true,
+          isRunning: this.running,
+          lastBuildTimestamp: timestamp,
+          lastAutoAttemptTimestamp: lastAttempt,
+          now: new Date(now),
+        })
+      ) {
+        void this.startBuild();
+      }
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  async startBuild(redesign = false, automaticRetry = false) {
+    if (this.running) return;
     this.running = true;
     this.controller = new AbortController();
-
-    let apiKey: string | null = null;
-    let apiBase = "";
+    const { signal } = this.controller;
+    this.state = { ...INITIAL_BUILD_STATE, running: true, phase: "setup" };
+    this.broadcast({ kind: "snapshot", state: this.state });
+    this.startKeepalive();
+    let recovery: Recovery | undefined;
+    let canRetry = false;
     try {
-      // Manual builds stamp here too. A cancel or a kill then waits 6 hours
-      // instead of the next heartbeat starting another one immediately.
-      await extensionStore.set(KEYS.lastAutoBuildAttempt, new Date().toISOString());
-      await this.clearFailureNotice();
-
       const settings = await loadSettings();
-      const { baseUrl, systemPrompt, model } = settings;
-      apiKey = settings.apiKey;
-      apiBase = baseUrl;
+      const { baseUrl, apiKey, model, systemPrompt } = settings;
+      // Missing local settings are a preflight error, not a failed edition.
       if (!baseUrl.trim() || !apiKey?.trim() || !model.trim()) {
         await this.recordFailure(
           "Missing base URL, API key, or model. Complete your API settings and try again.",
+          {
+            configuration: true,
+            stampAttempt: false,
+          },
         );
         return;
       }
-
-      this.state = { ...INITIAL_BUILD_STATE, running: true, phase: "setup" };
-      this.broadcast({ kind: "snapshot", state: this.state });
-      this.startKeepalive();
-      console.log("[BuildManager] build started");
-      armProxyProbe(baseUrl);
-      const shownHistory = await loadShownHistory();
-      const now = new Date();
-
-      const result = await runHomepageBuild({
-        baseUrl,
-        apiKey,
-        model,
-        bridge: browserBridge,
-        userSystemPrompt: systemPrompt,
-        recentExposure: pruneShownHistory(shownHistory, now),
-        now,
-        blockedSites: async () => (await loadSettings()).blockedSites,
-        validateSource: validateHomepageTsx,
-        signal: this.controller.signal,
-        callbacks: {
-          onPhase: (phase, detail) => this.onPhase(phase, detail),
-          onText: (chunk) => this.onText(chunk),
-          onLog: (line) => this.onLog(line),
+      const revision = await settingsRevision(settings);
+      const { candidate, active } = await loadEditions();
+      const old = await extensionStore.get<Recovery>(KEYS.recovery);
+      canRetry = settings.autoRebuild && !!(active || candidate || (await loadHomepage()));
+      const prior = old?.revision === revision && !old.paused ? old : undefined;
+      const edition = redesign ? (candidate ?? active) : automaticRetry ? prior?.edition : undefined;
+      if (automaticRetry && (!prior?.nextRetryAt || !canRetry)) throw new Error("aborted");
+      if (redesign && !edition) throw new Error("No edition to redesign");
+      const now = Date.now();
+      const budget = (automaticRetry ? prior?.budget : undefined) ?? { calls: 0, elapsedMs: 0 };
+      recovery = {
+        budget,
+        revision,
+        edition,
+        selection: !edition && prior && prior.expiresAt > now ? prior.selection : undefined,
+        expiresAt: prior && prior.expiresAt > now ? prior.expiresAt : now + 3600000,
+        attempts: automaticRetry ? prior!.attempts + 1 : 0,
+      };
+      if (!edition) await extensionStore.set(KEYS.lastAutoBuildAttempt, new Date().toISOString());
+      await extensionStore.set(KEYS.recovery, recovery);
+      await this.clearFailureNotice();
+      await this.mirror(true);
+      const blocked = normalizeBlockList(settings.blockedSites);
+      const guard = async () => {
+        if ((await settingsRevision(await loadSettings())) !== revision) throw new Error("aborted");
+        signal.throwIfAborted();
+      };
+      let simplePublished = false;
+      const chat = homepageChat({ baseUrl, apiKey, model }, signal, {
+        budget,
+        // The alarm already represents a retry. A subsequent, new phase
+        // (e.g. design after successful curation) gets its own fast attempts.
+        delayed: () => automaticRetry && Boolean(edition) === Boolean(recovery?.edition),
+        beforeRequest: async () => {
+          await guard();
+          await extensionStore.set(KEYS.recovery, recovery);
+        },
+        onLog: (line) => this.onLog(this.state.phase + " " + line),
+        onRetry: async () => {
+          const draft = recovery?.edition;
+          if (edition || !draft || simplePublished) return;
+          await guard();
+          await this.queueCandidate(draft);
+          simplePublished = true;
+          this.count("updated");
+          this.broadcast({ kind: "simpleReady" });
         },
       });
-
-      // Persist the raw TSX; the page transpiles it for preview.
-      await saveHomepage(result.code);
-      await saveShownHistory(mergeShownHistory(shownHistory, result.exposure, now));
-      await this.clearFailureNotice();
-
+      const ask: typeof chat = async (system, input) => {
+        const reply = await chat(system, input);
+        await guard();
+        return reply;
+      };
+      if (!recovery.edition) {
+        const shown = pruneShownHistory(await loadShownHistory());
+        if (!recovery.selection) {
+          armProxyProbe(baseUrl);
+          recovery.selection = await collectSources(
+            browserBridge,
+            ask,
+            shown,
+            blocked,
+            systemPrompt,
+            (phase) => this.onPhase(phase),
+            signal,
+          );
+          await guard();
+          await extensionStore.set(KEYS.recovery, recovery);
+        }
+        this.onPhase("analyzing");
+        const draft = await curate(ask, recovery.selection, systemPrompt, blocked, shown);
+        await guard();
+        recovery = { revision, budget, attempts: 0, edition: draft, expiresAt: Date.now() + 3600000 };
+        await extensionStore.set(KEYS.recovery, recovery);
+      }
+      this.onPhase("writing");
+      const draft = recovery.edition!;
+      if (!stories(draft).every((s) => safeUrl(s.url, blocked))) throw new Error("aborted");
+      const result: Edition = { ...draft, layout: undefined, version: crypto.randomUUID() };
+      let failure: unknown;
+      try {
+        if (settings.creativeLayout) result.layout = await design(ask, draft, systemPrompt);
+      } catch (error) {
+        failure = error;
+      }
+      await guard();
+      // Persist content before dropping its checkpoint, including on a first-run
+      // design failure. A failed redesign must not displace a usable edition.
+      if (result.layout || (!simplePublished && (!edition || (!active && !candidate)))) {
+        await this.queueCandidate(result);
+      }
+      if (!edition && !simplePublished) this.count("updated");
+      if (failure) {
+        await this.handleFailure(failure, recovery, settings.autoRebuild, true);
+      } else {
+        await extensionStore.remove(KEYS.recovery);
+      }
       this.state = { ...this.state, running: false, phase: "done" };
-      this.broadcast({ kind: "done", code: result.code });
+      this.broadcast({ kind: "done", redesign: !!edition && automaticRetry });
       await this.mirror(true);
-      console.log("[BuildManager] build done", { bytes: result.code.length });
     } catch (error) {
-      const raw = error instanceof Error ? error.message : String(error);
-      const needle = apiKey ? credentialNeedle(apiBase, apiKey) : "";
-      const message = needle ? raw.split(needle).join("[redacted]") : raw;
-      if (message === "aborted") {
+      if (signal.aborted || (error instanceof Error && error.message === "aborted")) {
+        this.count("cancelled");
+        await extensionStore.remove(KEYS.recovery);
         this.state = { ...INITIAL_BUILD_STATE };
         this.broadcast({ kind: "snapshot", state: this.state });
         await this.mirror(true);
-        return;
+      } else if (recovery) {
+        await this.handleFailure(error, recovery, canRetry, false);
+      } else {
+        await this.recordFailure("Could not prepare homepage storage.");
       }
-      await this.recordFailure(message);
-      console.error("[BuildManager] build failed", message);
     } finally {
       this.running = false;
       this.controller = null;
@@ -242,11 +389,36 @@ export class BuildManager {
     }
   }
 
+  private async handleFailure(error: unknown, recovery: Recovery, enabled: boolean, layout: boolean) {
+    const failure = error instanceof RequestFailure ? error : undefined;
+    const paused = failure?.kind === "configuration";
+    const retryAt =
+      failure?.kind === "temporary" && enabled && (!recovery.budget || hasChatBudget(recovery.budget))
+        ? nextRetryAt(recovery.attempts, layout, Date.now(), failure.retryAt)
+        : undefined;
+    if (!layout && !retryAt) this.count("contentFailed");
+    if (layout && !retryAt && !paused) await extensionStore.remove(KEYS.recovery);
+    else await extensionStore.set(KEYS.recovery, { ...recovery, paused, nextRetryAt: retryAt });
+    const message = error instanceof Error ? error.message : "Could not build homepage";
+    if (!layout || paused || retryAt) {
+      await this.recordFailure((layout ? "Layout unavailable. " : "") + message, {
+        retryAt,
+        retryNumber: recovery.attempts + 1,
+        configuration: paused,
+        needsAttention: !retryAt,
+        stampAttempt: !layout,
+        layout,
+      });
+    }
+  }
+
   async cancel() {
     if (this.controller) {
       this.controller.abort();
+      await extensionStore.remove(KEYS.recovery);
       return;
     }
+    await extensionStore.remove(KEYS.recovery);
     await this.publishIdle();
   }
 
@@ -254,16 +426,17 @@ export class BuildManager {
 
   private onPhase(phase: RunPhase, detail?: string) {
     const mapped = stepForPhase(phase);
-    const stepIndex =
-      mapped === undefined ? this.state.stepIndex : Math.max(this.state.stepIndex, mapped);
+    const stepIndex = mapped === undefined ? this.state.stepIndex : Math.max(this.state.stepIndex, mapped);
     this.state = { ...this.state, phase, stepIndex, detail: detail ?? "" };
     this.broadcast({ kind: "phase", phase, stepIndex, detail: detail ?? "" });
-    void this.mirror(false);
-  }
-
-  private onText(chunk: string) {
-    this.state = { ...this.state, narration: this.state.narration + chunk };
-    this.broadcast({ kind: "text", chunk });
+    const activity: Partial<Record<RunPhase, string>> = {
+      history: "Selecting sources from history and saved links.",
+      scraping: "Collecting articles from the selected sites.",
+      analyzing: "Checking sources and editing this edition.",
+      writing: "Designing a layout for the selected stories.",
+    };
+    const status = activity[phase];
+    if (status) this.onLog(status);
     void this.mirror(false);
   }
 
@@ -340,30 +513,39 @@ export class BuildManager {
 
   // ---- failure surfacing ---------------------------------------------------
 
-  /** A failure from before this notice existed still sits on the build snapshot. */
-  private async surfaceStoredError() {
-    if (await loadBuildFailure()) return;
-    const snap = await extensionStore.get<BuildState>(KEYS.buildSnapshot);
-    if (!snap?.error || snap.running || snap.error === "aborted") return;
-    const at = (await extensionStore.get<string>(KEYS.lastAutoBuildAttempt)) ?? new Date().toISOString();
-    await saveBuildFailure({ message: snap.error, at, needsAttention: true });
-    await extensionStore.set(KEYS.buildSnapshot, { ...snap, error: null, phase: null });
-    this.notifyFailure(snap.error, "Homepage build failed — needs you", true);
-  }
-
   private async recordFailure(
     message: string,
-    options?: { stampAttempt?: boolean; title?: string; needsAttention?: boolean },
+    options?: {
+      stampAttempt?: boolean;
+      title?: string;
+      needsAttention?: boolean;
+      configuration?: boolean;
+      retryAt?: number;
+      retryNumber?: number;
+      layout?: boolean;
+    },
   ) {
     const needsAttention = options?.needsAttention !== false;
     if (options?.stampAttempt !== false) {
       await extensionStore.set(KEYS.lastAutoBuildAttempt, new Date().toISOString());
     }
-    await saveBuildFailure({ message, at: new Date().toISOString(), needsAttention });
+    await saveBuildFailure({
+      message,
+      at: new Date().toISOString(),
+      layout: options?.layout,
+      retryNumber: options?.retryNumber,
+      configuration: options?.configuration,
+      retryAt: options?.retryAt,
+      needsAttention,
+    });
+    if (options?.layout && this.running) {
+      if (needsAttention) this.notifyFailure(message, "Homepage layout unavailable");
+      return;
+    }
     this.state = { ...this.state, running: false, phase: "error", error: message };
     this.broadcast({ kind: "error", message });
     await this.mirror(true);
-    this.notifyFailure(message, options?.title ?? "Homepage build failed — needs you", needsAttention);
+    if (needsAttention) this.notifyFailure(message, options?.title ?? "Homepage build failed");
   }
 
   private async clearFailureNotice() {
@@ -375,18 +557,13 @@ export class BuildManager {
     }
   }
 
-  private notifyFailure(message: string, title: string, needsAttention: boolean) {
-    // Always notify. An open new tab is easy to miss, and a headless failure
-    // used to vanish when the worker went back to sleep.
-    const retry = needsAttention
-      ? " It will not retry for " + REBUILD_AFTER_HOURS + " hours."
-      : "";
+  private notifyFailure(message: string, title: string) {
     try {
       browser.notifications.create(FAILURE_NOTIFICATION_ID, {
         type: "basic",
         iconUrl: browser.runtime.getURL("/icon/128.png"),
         title,
-        message: (message + retry).slice(0, 220),
+        message: message.slice(0, 220),
         requireInteraction: true,
         priority: 2,
       });

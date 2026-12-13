@@ -8,3 +8,6 @@ export * from "./orchestrator";
 export * from "./site-filter";
 export * from "./tool-loop";
 export * from "./tidy";
+export * from "./homepage-chat";
+export * from "./edition";
+export * from "./layout";

@@ -420,3 +420,29 @@ body {
 .tidy-card a {
   color: #0066cc;
 }
+
+.edition-mode {
+  position: fixed;
+  bottom: 16px;
+  left: 16px;
+  padding: 8px 12px;
+  font: 13px system-ui;
+  color: #33433e;
+  background: #f5f6f1;
+  border: 1px solid #d2dbd4;
+  border-radius: 10px;
+}
+.edition-mode button {
+  background: none;
+  border: 0;
+  color: #126247;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 600;
+  margin-left: 6px;
+}
+.failure-banner:not(.needs-attention) { background: #355750; }
+@media (max-width: 540px) {
+  .failure-banner { flex-wrap: wrap; gap: 8px; }
+  .edition-mode { bottom: 72px; }
+}

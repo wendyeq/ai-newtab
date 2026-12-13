@@ -1,7 +1,7 @@
 /**
  * Auto-rebuild policy, evaluated by the worker's alarm heartbeat.
- * Rebuild when the homepage is at least 6 hours old. A failed attempt waits
- * 6 hours too, so a persistent error cannot loop. The heartbeat only runs
+ * Rebuild when the homepage is at least 6 hours old. Short retries are handled
+ * separately before checking this normal schedule. The heartbeat only runs
  * while Chrome is open.
  */
 
@@ -26,7 +26,7 @@ export interface AutoRebuildInput {
  * - Never fires before the first manual build, so nothing spends on the API
  *   before the user has engaged.
  * - Fires once the last successful homepage is at least 6 hours old.
- * - A failed, cancelled, or interrupted attempt also waits 6 hours, so the
+ * - Outside the short retry window, attempts wait 6 hours so the
  *   same error cannot start another build on the next heartbeat.
  */
 export function shouldAutoRebuild(input: AutoRebuildInput): boolean {
@@ -38,4 +38,9 @@ export function shouldAutoRebuild(input: AutoRebuildInput): boolean {
   if (ageMs(lastBuildTimestamp) < REBUILD_AFTER_MS) return false;
   if (lastAutoAttemptTimestamp && ageMs(lastAutoAttemptTimestamp) < REBUILD_AFTER_MS) return false;
   return true;
+}
+
+export function nextRetryAt(attempts: number, design: boolean, now: number, retryAfter = 0) {
+  if (attempts >= (design ? 1 : 3)) return undefined;
+  return Math.max(now + 15 * 60_000, retryAfter);
 }

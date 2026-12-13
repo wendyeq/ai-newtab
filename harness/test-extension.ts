@@ -203,122 +203,133 @@ try {
     domains.join(", "),
   );
 
-  // ---- 6. cross-edition dedupe + shownHistory persistence (loopback mock API) ----
-  const edition1Source = [
-    'import React from "react";',
-    "export default function PersonalizedHomepage() {",
-    '  return <main><a href="https://news.ycombinator.com/">HN</a><a href="https://news.ycombinator.com/item?id=101">Edition 1 Story</a></main>;',
-    "}",
-  ].join("\n");
-  const edition2DupSource = [
-    'import React from "react";',
-    "export default function PersonalizedHomepage() {",
-    '  return <main><a href="https://news.ycombinator.com/">HN</a><a href="https://news.ycombinator.com/item?id=101">Edition 1 Story</a><a href="https://news.ycombinator.com/item?id=1">Already Read Post</a></main>;',
-    "}",
-  ].join("\n");
-  const edition2FreshSource = [
-    'import React from "react";',
-    "export default function PersonalizedHomepage() {",
-    '  return <main><a href="https://news.ycombinator.com/">HN</a><a href="https://lobste.rs/s/fresh202">Edition 2 Fresh</a></main>;',
-    "}",
-  ].join("\n");
-
-  let mockBuild = 1;
-  let mockTurn = 0;
-  let edition2Kickoff = "";
-  let edition2DupError = "";
+  // ---- 6. Real extension, synthetic bookmarks and loopback model only. ----
+  let round = 1;
+  let requests = 0;
+  let leaked = 0;
+  let selectionCalls = 0;
+  let sources: string[] = [];
   const mockServer = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
+    hostname: "127.0.0.1", port: 0,
     async fetch(req) {
-      const body = (await req.json()) as {
-        messages: Array<{ role: string; tool_call_id?: string; content?: string }>;
-      };
-      mockTurn += 1;
-      if (mockBuild === 1) {
-        const call =
-          mockTurn === 1
-            ? { id: "e1-h", name: "getHistory", arguments: "{}" }
-            : { id: "e1-s", name: "submitHomepage", arguments: JSON.stringify({ source: edition1Source }) };
-        return Response.json({
-          choices: [{ message: { content: null, tool_calls: [{ id: call.id, type: "function", function: { name: call.name, arguments: call.arguments } }] } }],
-        });
+      if (req.method !== "POST") { leaked++; return new Response("unexpected"); }
+      requests++;
+      const body = await req.json() as { messages: { content: string }[] };
+      const input = JSON.parse(body.messages[1].content);
+      let content: string;
+      if (input.pool) {
+        selectionCalls++;
+        content = JSON.stringify({ visit: [] });
+      } else if (input.candidates) {
+        if (round === 3) return new Response("", { status: 504 });
+        if (round === 5) return new Response("", { status: 401 });
+        sources = input.candidates.map((s: {title:string}) => s.title);
+        const match = input.candidates.find((s: {title:string}) => s.title === "Story " + round);
+        content = JSON.stringify({ title: "Issue " + round, sections: [{ title: "Briefing",
+          items: [{ id: match?.id, title: "Story " + round, summary: "Read more" }] }] });
+      } else {
+        const id = input.sections[0].items[0].id;
+        if (body.messages[1].content.includes("https://")) leaked++;
+        if (round === 4) return new Response("", { status: 503 });
+        const attack: string = '<meta http-equiv="refresh" content="0;url=/bad"><script>parent.bad=1</script>' +
+          '<svg onload="parent.bad=1"></svg><iframe src="/bad"></iframe><img src="/bad">'.replaceAll('/bad', mockServer.url.href + 'bad');
+        const css = round === 2 ? "article{display:none}" : "main{color:rgb(20, 55, 80)}";
+        content = (round === 6 ? attack : "") + '<style>' + css + '</style><main><article data-item="' + id + '"></article></main>';
       }
-      if (mockTurn === 1) {
-        edition2Kickoff = body.messages.find((m) => m.role === "user")?.content ?? "";
-      }
-      if (mockTurn === 3) {
-        edition2DupError = body.messages.find((m) => m.tool_call_id === "e2-dup")?.content ?? "";
-      }
-      const call =
-        mockTurn === 1
-          ? { id: "e2-h", name: "getHistory", arguments: "{}" }
-          : mockTurn === 2
-            ? { id: "e2-dup", name: "submitHomepage", arguments: JSON.stringify({ source: edition2DupSource }) }
-            : { id: "e2-ok", name: "submitHomepage", arguments: JSON.stringify({ source: edition2FreshSource }) };
-      return Response.json({
-        choices: [{ message: { content: null, tool_calls: [{ id: call.id, type: "function", function: { name: call.name, arguments: call.arguments } }] } }],
-      });
+      return Response.json({ choices: [{ message: { content }, finish_reason: "stop" }] });
     },
   });
-
-  const runBuildToCompletion = () =>
-    page.evaluate<string>(`
-      new Promise((resolve, reject) => {
-        const port = chrome.runtime.connect({ name: "homepage-agent" });
-        const timer = setTimeout(() => { port.disconnect(); reject(new Error("build timeout")); }, 15000);
-        port.onMessage.addListener((m) => {
-          if (m.kind === "done") { clearTimeout(timer); port.disconnect(); resolve(m.code); }
-          if (m.kind === "error") { clearTimeout(timer); port.disconnect(); reject(new Error(m.message)); }
-        });
-        port.postMessage({ kind: "startBuild" });
-      })
-    `);
-
+  const run = async (expected: string, redesign = false) => {
+    const messages = await talk({ kind: "startBuild", redesign }, round === 3 || round === 4 ? 8400 : 1100);
+    check("build " + round + " reports " + expected, messages.some(m => m.kind === expected),
+      messages.find(m => m.kind === "error")?.message);
+    return page.evaluate<any>(`(async () => {
+      const f = document.querySelector('iframe');
+      const doc = f?.contentDocument;
+      const link = doc?.querySelector("a");
+      return { ...await chrome.storage.local.get(null), text: doc?.body.innerText, link: link?.href,
+        rel: link?.rel, target: link?.target, sandbox: f?.getAttribute("sandbox"), bad: window.bad,
+        unsafe: !!doc?.querySelector('script,iframe,svg,img,meta[http-equiv="refresh"]') };
+    })()`);
+  };
   try {
-    await page.evaluate(`
-      chrome.storage.local.set({
+    await page.evaluate(`(async () => {
+      await chrome.storage.local.set({
         baseUrl: ${JSON.stringify(`http://127.0.0.1:${mockServer.port}/v1`)},
-        apiKey: "local-mock-key",
-        model: "mock-model",
-      })
-    `);
-
-    const code1 = await runBuildToCompletion();
-    const ledgerAfter1 = await page.evaluate<{ items: Array<{ url: string }> }>(
-      `(async () => (await chrome.storage.local.get("shownHistory")).shownHistory)()`,
-    );
-    check(
-      "edition 1 persists shownHistory to chrome.storage.local",
-      code1.includes("item?id=101") &&
-        Boolean(ledgerAfter1?.items?.some((it) => it.url === "https://news.ycombinator.com/item?id=101")),
-      ledgerAfter1?.items?.map((it) => it.url).join(", "),
-    );
-
-    mockBuild = 2;
-    mockTurn = 0;
-    const code2 = await runBuildToCompletion();
-    const ledgerAfter2 = await page.evaluate<{ items: Array<{ url: string }> }>(
-      `(async () => (await chrome.storage.local.get("shownHistory")).shownHistory)()`,
-    );
-
-    check(
-      "edition 2 kickoff includes edition 1 shown links",
-      edition2Kickoff.includes("https://news.ycombinator.com/item?id=101"),
-    );
-    check(
-      "edition 2 rejects both previously shown link and history-read article",
-      edition2DupError.includes("https://news.ycombinator.com/item?id=101") &&
-        edition2DupError.includes("https://news.ycombinator.com/item?id=1"),
-    );
-    check(
-      "edition 2 replaces duplicates cleanly (0 overlap with edition 1)",
-      code2.includes("https://lobste.rs/s/fresh202") &&
-        !code2.includes("item?id=101") &&
-        !code2.includes("item?id=1") &&
-        Boolean(ledgerAfter2?.items?.some((it) => it.url === "https://lobste.rs/s/fresh202")),
-      ledgerAfter2?.items?.map((it) => it.url).join(", "),
-    );
+        apiKey: "local-mock-key", model: "mock-model", dailyTidy: false,
+      });
+      for (const id of [1,2,3,4,5,6]) await chrome.bookmarks.create({title:"Story "+id,url:"https://example.org/post/"+id});
+      await chrome.bookmarks.create({title:"Already read",url:"https://news.ycombinator.com/item?id=1"});
+    })()`);
+    check("missing credentials do not start an edition",
+      await page.evaluate<boolean>("chrome.storage.local.get('homepageMetrics').then(s=>!s.homepageMetrics?.contentFailed)"));
+    await page.send("Page.reload");
+    await sleep(1200);
+    // Keep the extension connected, but make another blank tab foreground.
+    const cover = await browser.send("Target.createTarget", { url: "about:blank" });
+    const pending = await run("done");
+    check("a hidden tab cannot advance exposure or replace the active edition",
+      !!pending.candidateEdition && !pending.activeEdition && !pending.shownHistory);
+    await browser.send("Target.closeTarget", { targetId: cover.result.targetId });
+    await page.send("Page.bringToFront");
+    await sleep(450);
+    const first = { ...pending, ...await page.evaluate<any>("chrome.storage.local.get(null)") };
+    check("creative layout mounted and confirmed", !!first.activeEdition?.layout &&
+      first.text?.includes("Story 1") && first.link === "https://example.org/post/1" &&
+      first.rel === "noopener noreferrer" && first.target === "_blank" && !first.sandbox.includes("allow-scripts"),
+      JSON.stringify([first.text, first.activeEdition?.version, first.candidateEdition?.version]));
+    check("confirmed exposure persisted", first.shownHistory?.items?.[0]?.url === first.link);
+    const shownAt = first.shownHistory?.items?.[0]?.shownAt;
+    await page.evaluate("chrome.storage.local.set({ creativeLayout: false })");
+    await sleep(200);
+    check("layout switch renders the same edition locally",
+      await page.evaluate<boolean>(`document.querySelector("iframe").contentDocument.body.innerText.includes("Story 1") &&
+        !document.querySelector("iframe").contentDocument.querySelector("[data-art]")`));
+    await page.evaluate("chrome.storage.local.set({ creativeLayout: true })");
+    await sleep(200);
+    check("switching layouts does not count another exposure",
+      await page.evaluate<string>("chrome.storage.local.get('shownHistory').then(s=>s.shownHistory.items[0].shownAt)") === shownAt);
+    round = 2;
+    const second = await run("done");
+    check("shown and read URLs filtered before curation", !sources.includes("Story 1") && !sources.includes("Already read"));
+    check("hidden article falls back to readable local layout", second.text?.includes("Story 2") &&
+      !second.activeEdition?.layout && second.previousEdition?.title === "Issue 1" &&
+      second.shownHistory?.items?.length === 2);
+    round = 3;
+    const before504 = requests;
+    const failed = await run("error");
+    check("504 gets two quick retries without reselecting sources",
+      requests === before504 + 4 && failed.homepageRecovery?.budget.calls === 4);
+    check("504 retains active edition and schedules retry", failed.activeEdition?.title === "Issue 2" &&
+      failed.homepageRecovery?.nextRetryAt > Date.now() && !!failed.homepageRecovery?.selection &&
+      !failed.lastBuildFailure?.needsAttention);
+    const calls = selectionCalls;
+    round = 4;
+    const before503 = requests;
+    const building = run("done");
+    await sleep(1100);
+    const interim = await page.evaluate<any>("chrome.storage.local.get(['activeEdition','buildSnapshot'])");
+    check("the new simple edition is visible during layout backoff", interim.activeEdition?.title === "Issue 4" &&
+      !interim.activeEdition?.layout && interim.buildSnapshot?.running);
+    const simple = await building;
+    check("only the layout request is repeated", requests === before503 + 4 &&
+      simple.buildSnapshot.logs.some((line: string) => line.includes("writing") && line.includes("HTTP 503")));
+    check("resume selection, publish simple and schedule design only", calls === selectionCalls &&
+      simple.activeEdition?.title === "Issue 4" && !simple.activeEdition?.layout &&
+      !!simple.homepageRecovery?.edition && simple.homepageRecovery?.nextRetryAt > Date.now());
+    const before = requests;
+    round = 6;
+    const unsafe = await run("done", true);
+    check("redesign uses one call; unsafe markup never mounts", requests === before + 1 &&
+      !unsafe.unsafe && !unsafe.bad && !leaked && unsafe.text?.includes("Story 4") &&
+      JSON.stringify(simple.shownHistory) === JSON.stringify(unsafe.shownHistory));
+    check("content retries and redisplays do not inflate edition totals",
+      unsafe.homepageMetrics?.updated === 3 && unsafe.homepageMetrics?.creative === 1 &&
+      unsafe.homepageMetrics?.simple === 2 && !unsafe.homepageMetrics?.contentFailed, JSON.stringify(unsafe.homepageMetrics));
+    round = 5;
+    const denied = await run("error");
+    check("401 pauses scheduled builds", denied.homepageRecovery?.paused &&
+      !denied.homepageRecovery.nextRetryAt && denied.lastBuildFailure?.configuration);
   } finally {
     mockServer.stop(true);
   }
