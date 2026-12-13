@@ -84,7 +84,7 @@ onto a blocked host is dropped before its content is uploaded. Local-network
 addresses (localhost, private IPs, `.local` and `.internal` hosts) are always blocked.
 
 **Base URL and model.** The base URL is an OpenAI-compatible API root, for
-example `https://gate.wendyeq.top/v1`. The model is the name that endpoint
+example `https://api.openai.com/v1`. The model is the name that endpoint
 expects. Both are free text, and you can change them later in Settings. They
 take effect from your next build.
 

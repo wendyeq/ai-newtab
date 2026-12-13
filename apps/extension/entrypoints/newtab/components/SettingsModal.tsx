@@ -92,7 +92,7 @@ export function SettingsModal({
             type="text"
             value={baseUrlDraft}
             onChange={(e) => setBaseUrlDraft(e.target.value)}
-            placeholder="https://gate.wendyeq.top/v1"
+            placeholder="https://api.openai.com/v1"
             style={fieldStyle}
           />
         </label>

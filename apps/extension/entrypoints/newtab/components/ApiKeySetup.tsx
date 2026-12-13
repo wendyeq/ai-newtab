@@ -30,7 +30,7 @@ export function ApiKeySetup({ onSave }: { onSave: (settings: { baseUrl: string; 
           type="text"
           value={baseUrl}
           onChange={(e) => setBaseUrl(e.target.value)}
-          placeholder="https://gate.wendyeq.top/v1"
+          placeholder="https://api.openai.com/v1"
           style={inputStyle}
         />
       </label>
