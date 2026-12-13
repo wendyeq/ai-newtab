@@ -38,7 +38,9 @@ export const LOG_RETENTION = 40;
 // page → worker
 export type PageMsg =
   | { kind: "subscribe" } //                    → replies with a snapshot
-  | { kind: "startBuild" } // no-op if one is already running
+  | { kind: "opened"; outcome: "openedCurrent" | "openedPrevious" | "openedEmpty" }
+  | { kind: "confirm"; version: string; creative: boolean }
+  | { kind: "startBuild"; redesign?: boolean } // no-op if one is already running
   | { kind: "cancel" }
   | TidyPageMsg;
 
@@ -48,7 +50,8 @@ export type BuildMsg =
   | { kind: "phase"; phase: RunPhase; stepIndex: number; detail: string }
   | { kind: "text"; chunk: string } // narration delta
   | { kind: "log"; line: string }
-  | { kind: "done"; code: string } // homepage saved; carries the raw TSX
+  | { kind: "simpleReady" }
+  | { kind: "done"; redesign: boolean } // candidate ready, not yet shown
   | { kind: "error"; message: string }
   // bookmark tidy
   | { kind: "tidyStatus"; status: TidyStatus }

@@ -1,24 +1,23 @@
 import { useCallback, useEffect, useState } from "react";
-import { DEFAULT_BLOCKED_SITES } from "@homepage/agent-core";
+import { DEFAULT_BLOCKED_SITES, normalizeBlockList, legacyEdition, safeUrl, stories, type Edition } from "@homepage/agent-core";
 import { BUILD_STEPS } from "@/lib/protocol";
 import {
   FAILURE_NOTIFICATION_ID,
   KEYS,
   clearBuildFailure,
   loadBuildFailure,
-  loadHomepage,
+  loadHomepage, loadEditions,
   loadSettings,
   saveSetting,
   type BuildFailure,
 } from "@/lib/storage";
-import { compileHomepage } from "@/lib/transpile";
 import { ApiKeySetup } from "./components/ApiKeySetup";
 import { BuildFailureBanner } from "./components/BuildFailureBanner";
 import { BuildProgress } from "./components/BuildProgress";
 import { HomepagePreview } from "./components/HomepagePreview";
 import { SettingsModal } from "./components/SettingsModal";
 import { TidyCard } from "./components/TidyCard";
-import { btn, errorBox } from "./components/ui";
+import { btn } from "./components/ui";
 import { useHomepageBuild } from "./useHomepageBuild";
 
 export default function App() {
@@ -28,31 +27,38 @@ export default function App() {
   const [systemPrompt, setSystemPrompt] = useState("");
   const [blockedSites, setBlockedSites] = useState<string[]>(DEFAULT_BLOCKED_SITES);
   const [model, setModel] = useState("");
+  const [creativeLayout, setCreativeLayout] = useState(true);
   const [autoRebuild, setAutoRebuild] = useState(true);
   const [dailyTidy, setDailyTidy] = useState(true);
   const [tidyBatchSize, setTidyBatchSize] = useState(15);
-  /** Transpiled homepage, ready for the sandbox. */
-  const [renderedCode, setRenderedCode] = useState<string | null>(null);
-  /** Real TSX compile error if a saved homepage failed to transpile. */
-  const [compileError, setCompileError] = useState<string | null>(null);
+  const [edition, setEdition] = useState<Edition>();
+  const [fallback, setFallback] = useState<Edition>();
   const [showSettings, setShowSettings] = useState(false);
   /** Expand the full progress view over an existing homepage. */
   const [viewProgress, setViewProgress] = useState(false);
   /** Failure kept in storage, so it is still here after the worker restarts. */
   const [failure, setFailure] = useState<BuildFailure | null>(null);
 
-  const applyHomepageSource = useCallback((source: string) => {
-    const compiled = compileHomepage(source);
-    if (compiled.ok) {
-      setRenderedCode(compiled.code);
-      setCompileError(null);
-      return;
-    }
-    setRenderedCode(null);
-    setCompileError(compiled.error);
+  const refresh = useCallback(async (redesign = false) => {
+    if (redesign) return;
+    const [{ active, previous, candidate }, legacy, settings] = await Promise.all([
+      loadEditions(), loadHomepage(), loadSettings(),
+    ]);
+    const blocked = normalizeBlockList(settings.blockedSites);
+    const eligible = [candidate, active, previous].filter((e): e is Edition =>
+      !!e && stories(e).length > 0 && stories(e).every(s => safeUrl(s.url, blocked)));
+    const saved = legacy && legacyEdition(legacy, blocked);
+    // Background redesign never interrupts a reader already on the simple edition.
+    setCreativeLayout(settings.creativeLayout);
+    setEdition(eligible[0] ?? saved);
+    setFallback(eligible[1] ?? saved);
   }, []);
 
-  const { state, build, cancel, tidy, tidySend } = useHomepageBuild(applyHomepageSource);
+  const { state, build, cancel, tidy, tidySend, confirm, opened } = useHomepageBuild(refresh);
+
+  useEffect(() => {
+    if (!loading && !edition && !state.running) opened("openedEmpty");
+  }, [loading, edition, state.running, opened]);
 
   // Once a build finishes, drop back to the homepage view.
   useEffect(() => {
@@ -64,7 +70,7 @@ export default function App() {
   useEffect(() => {
     (async () => {
       try {
-        const [settings, homepage] = await Promise.all([loadSettings(), loadHomepage()]);
+        const [settings] = await Promise.all([loadSettings(), refresh()]);
         setBaseUrl(settings.baseUrl);
         setApiKey(settings.apiKey);
         setSystemPrompt(settings.systemPrompt);
@@ -73,12 +79,12 @@ export default function App() {
         setAutoRebuild(settings.autoRebuild);
         setDailyTidy(settings.dailyTidy);
         setTidyBatchSize(settings.tidyBatchSize);
-        if (homepage?.code) applyHomepageSource(homepage.code);
+
       } finally {
         setLoading(false);
       }
     })();
-  }, [applyHomepageSource]);
+  }, [refresh]);
 
   const saveKey = useCallback(async (settings: { baseUrl: string; apiKey: string; model: string }) => {
     await Promise.all([
@@ -107,11 +113,10 @@ export default function App() {
       setBlockedSites(next.blockedSites);
       setSystemPrompt(next.prompt);
       setShowSettings(false);
-      setRenderedCode(null);
-      setCompileError(null);
+      await refresh();
       build();
     },
-    [build],
+    [build, refresh],
   );
 
   const toggleAutoRebuild = useCallback(async (next: boolean) => {
@@ -135,7 +140,10 @@ export default function App() {
       if (!gone) setFailure(found ?? null);
     });
     const onChange = (changes: { [key: string]: { newValue?: unknown } }, area: string) => {
-      if (area !== "local" || !(KEYS.lastBuildFailure in changes)) return;
+      if (area !== "local") return;
+      if (KEYS.creativeLayout in changes) setCreativeLayout(changes[KEYS.creativeLayout].newValue !== false);
+      if (KEYS.blockedSites in changes) void refresh();
+      if (!(KEYS.lastBuildFailure in changes)) return;
       setFailure((changes[KEYS.lastBuildFailure]?.newValue as BuildFailure | undefined) ?? null);
     };
     browser.storage.onChanged.addListener(onChange);
@@ -143,7 +151,7 @@ export default function App() {
       gone = true;
       browser.storage.onChanged.removeListener(onChange);
     };
-  }, []);
+  }, [refresh]);
 
   const dismissFailure = useCallback(() => {
     setFailure(null);
@@ -153,52 +161,57 @@ export default function App() {
 
   const failureBanner =
     failure && !state.running ? (
-      <BuildFailureBanner failure={failure} onRetry={() => build()} onDismiss={dismissFailure} />
+      <BuildFailureBanner failure={failure} onRetry={() => failure.configuration ? setShowSettings(true) : build(failure.layout)} onDismiss={dismissFailure} />
     ) : null;
 
   if (loading) return <div style={{ padding: 20, textAlign: "center" }}>Loading…</div>;
   if (!baseUrl.trim() || !apiKey?.trim() || !model.trim()) return <ApiKeySetup onSave={saveKey} />;
 
   // With no homepage to fall back to, a running build takes over the tab.
-  if (state.running && (!renderedCode || viewProgress)) {
+  if (state.running && (!edition || viewProgress)) {
     return (
       <BuildProgress
         state={state}
         onCancel={cancel}
-        onBack={renderedCode ? () => setViewProgress(false) : undefined}
+        onBack={edition ? () => setViewProgress(false) : undefined}
       />
     );
   }
 
-  if (!renderedCode) {
+  const settingsModal = showSettings && (
+        <SettingsModal
+          initialPrompt={systemPrompt}
+          blockedSites={blockedSites}
+          baseUrl={baseUrl}
+          model={model}
+          creativeLayout={creativeLayout}
+          onToggleCreativeLayout={async value => {
+            await saveSetting("creativeLayout", value);
+            setCreativeLayout(value);
+          }}
+          autoRebuild={autoRebuild}
+          onToggleAutoRebuild={toggleAutoRebuild}
+          dailyTidy={dailyTidy}
+          tidyBatchSize={tidyBatchSize}
+          onToggleDailyTidy={toggleDailyTidy}
+          onTidyBatchSize={changeTidyBatchSize}
+          onClose={() => setShowSettings(false)}
+          onSave={savePrompt}
+        />
+  );
+
+  if (!edition) {
     return (
       <div style={{ maxWidth: 560, margin: "14vh auto", padding: 24, fontFamily: "system-ui" }}>
-        <h1 style={{ fontSize: 26 }}>
-          {compileError ? "Saved homepage failed to compile" : "Build your homepage"}
-        </h1>
+        <h1 style={{ fontSize: 26 }}>Build your homepage</h1>
         <p style={{ color: "#555", lineHeight: 1.6 }}>
-          {compileError
-            ? "The saved homepage source has a TSX syntax error and could not be compiled. Rebuild to generate a working page."
-            : "The agent reads your browsing history and a sample of your bookmarks, opens the pages you actually follow, and writes a homepage from what it finds today."}
+          The agent uses your browsing history and bookmarks to select stories and design a personal edition.
         </p>
-        {compileError && (
-          <pre
-            style={{
-              ...errorBox,
-              margin: "16px 0",
-              padding: 12,
-              borderRadius: 4,
-              whiteSpace: "pre-wrap",
-              wordBreak: "break-word",
-            }}
-          >
-            {compileError}
-          </pre>
-        )}
+        {settingsModal}
         {failureBanner}
         <div style={{ display: "flex", gap: 12, marginTop: 16 }}>
           <button style={btn} onClick={() => build()}>
-            {compileError ? "Rebuild now" : "Build today\u2019s homepage"}
+            Build today’s homepage
           </button>
         </div>
         <TidyCard tidy={tidy} send={tidySend} />
@@ -246,26 +259,11 @@ export default function App() {
         </button>
       </div>
 
-      <HomepagePreview code={renderedCode} />
+      <HomepagePreview opened={opened} allowCreative={creativeLayout} edition={edition} fallback={fallback} confirm={confirm} redesign={() => build(true)} />
 
       <TidyCard tidy={tidy} send={tidySend} />
 
-      {showSettings && (
-        <SettingsModal
-          initialPrompt={systemPrompt}
-          blockedSites={blockedSites}
-          baseUrl={baseUrl}
-          model={model}
-          autoRebuild={autoRebuild}
-          onToggleAutoRebuild={toggleAutoRebuild}
-          dailyTidy={dailyTidy}
-          tidyBatchSize={tidyBatchSize}
-          onToggleDailyTidy={toggleDailyTidy}
-          onTidyBatchSize={changeTidyBatchSize}
-          onClose={() => setShowSettings(false)}
-          onSave={savePrompt}
-        />
-      )}
+      {settingsModal}
     </div>
   );
 }

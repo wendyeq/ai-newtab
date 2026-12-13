@@ -1,25 +1,28 @@
 import { expect, test } from "bun:test";
-import { executeGeneratedHomepage } from "./run-agent";
+import { renderEdition } from "./run-agent";
 
-test("generated source cannot read the API key from process.env", () => {
-  const keyName = "AI_NEWTAB_API_KEY";
-  const saved = process.env[keyName];
-  const key = "test-only-placeholder";
-  process.env[keyName] = key;
-  try {
-    const html = executeGeneratedHomepage([
-      'import React from "react";',
-      "export default function PersonalizedHomepage() {",
-      '  const fromProcess = typeof process === "undefined" ? "" : process.env.AI_NEWTAB_API_KEY || "";',
-      "  const fromGlobal = globalThis.process?.env?.AI_NEWTAB_API_KEY || \"\";",
-      '  return <p>{fromProcess || fromGlobal ? "leaked" : "hidden"}</p>;',
-      "}",
-    ].join("\n"));
-    expect(html.includes("leaked")).toBe(false);
-    expect(html.includes(key)).toBe(false);
-    expect(html.includes("hidden")).toBe(true);
-  } finally {
-    if (saved === undefined) delete process.env[keyName];
-    else process.env[keyName] = saved;
-  }
+test("the local reading copy treats model content as text and never evaluates it", () => {
+  const html = renderEdition({
+    editionId: "e1",
+    version: "1",
+    title: "News",
+    generatedAt: "",
+    scrapedDomains: {},
+    sections: [
+      {
+        title: "Top",
+        items: [
+          {
+            id: "a0",
+            url: "https://example.org/article",
+            title: "A <script> tag",
+            summary: "<script>globalThis.process.env.AI_NEWTAB_API_KEY</script>",
+          },
+        ],
+      },
+    ],
+  });
+  expect(html).toContain('href="https://example.org/article"');
+  expect(html).toContain("&lt;script&gt;globalThis.process.env.AI_NEWTAB_API_KEY&lt;/script&gt;");
+  expect(html).not.toContain("<script>");
 });

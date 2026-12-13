@@ -7,6 +7,8 @@ export function SettingsModal({
   blockedSites,
   baseUrl,
   model,
+  creativeLayout,
+  onToggleCreativeLayout,
   autoRebuild,
   onToggleAutoRebuild,
   dailyTidy,
@@ -20,6 +22,8 @@ export function SettingsModal({
   blockedSites: string[];
   baseUrl: string;
   model: string;
+  creativeLayout: boolean;
+  onToggleCreativeLayout: (next: boolean) => void;
   autoRebuild: boolean;
   onToggleAutoRebuild: (next: boolean) => void;
   dailyTidy: boolean;
@@ -116,6 +120,13 @@ export function SettingsModal({
             style={fieldStyle}
           />
         </label>
+        <label style={{ display: "block", marginTop: 16, fontSize: 14 }}>
+          <input type="checkbox" checked={creativeLayout}
+            onChange={(e) => onToggleCreativeLayout(e.target.checked)} /> AI-designed layouts
+        </label>
+        <p style={{ color: "#777", fontSize: 12, margin: "6px 0 0" }}>
+          Turn off to read the same stories in a simple layout and skip design requests.
+        </p>
         <label
           style={{
             display: "flex",
@@ -136,8 +147,9 @@ export function SettingsModal({
         </label>
         <p style={{ color: "#888", fontSize: 12, margin: "6px 0 0" }}>
           When on, the extension rebuilds in the background once the current homepage is 6
-          hours old. A failed attempt waits 6 hours, and the error stays on the new tab
-          until you dismiss it (uses your API key). Chrome has to be open.
+          hours old. Requests can retry twice within seconds, even on manual builds.
+          Automatic rebuilds also allow up to three delayed content retries and one layout retry,
+          at least 15 minutes apart. Retries use your API key.
         </p>
         <label
           style={{

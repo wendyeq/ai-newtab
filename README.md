@@ -5,18 +5,16 @@
 AI Homepage replaces Chrome's new-tab page with one that's written for you. An
 agent looks at what you've actually been browsing, opens the pages you follow
 (signed in as you), and writes a fresh homepage from what it finds there. It
-rebuilds itself in the background, so each new tab is up to date.
+can refresh in the background while Chrome is open.
 
 ![An example homepage in a morning-newspaper style](docs/preview.png)
 <sub>Illustration. Your homepage is built from your own browsing, so its stories will be different.</sub>
 
-A morning newspaper is just one look. You can describe any look and the next build
-follows it: a quiet one-column digest, a dense dashboard, a green-on-black
-terminal, a zine.
+A morning newspaper is just one look. You can suggest a quiet one-column digest, a dense dashboard or a zine. The model works within the extension’s layout and safety limits.
 
 > **Privacy, up front.** To build your homepage, the extension sends a summary of
-> your browsing history (top domains, visit counts, a few page titles) and the
-> cleaned-up HTML of up to 8 pages to the OpenAI-compatible API at the base URL
+> your browsing history (top domains, visit counts, a few page titles), a bookmark sample,
+> your instructions, and selected titles and text from up to 8 pages to the OpenAI-compatible API at the base URL
 > you enter, using your own API key.
 > Those pages are loaded in your signed-in browser, so they can include private
 > content. Your API key stays in the extension's local storage and is sent only
@@ -55,7 +53,7 @@ If Chrome asks whether to keep the changed new-tab page, choose **Keep it**.
    agent, reading your history, opening pages in your browser, analyzing them,
    and writing your homepage.
 
-The first build takes a few minutes. You can close the tab while it runs, since
+The first build can take a few minutes. You can close the tab while it runs, since
 the build lives in the extension's background worker and appears in any new tab
 you open.
 
@@ -63,23 +61,21 @@ you open.
 
 Click **⚙️ Settings** on the new tab.
 
-**Instructions.** Anything you write here goes into every build and takes priority
-over the agent's own defaults. This box sets both the content and the look:
+**Instructions.** The agent receives these preferences on each build. This box sets both the content and the look:
 
-| You write | You get |
+| You write | Example result |
 | --- | --- |
 | *"A morning newspaper. Serif type, a big masthead, a lead story, a column of briefs."* | A broadsheet front page |
 | *"One calm column. No images. Five things worth reading, with one line on why."* | A quiet reading list |
 | *"Dense dashboard: GitHub PRs and issues first, then Hacker News, then everything else."* | A work cockpit |
-| *"Green-on-black terminal, monospace, like a 1980s BBS."* | Exactly that |
-| *"Skip sports and politics. Always show the weather and my next three calendar events."* | Your rules, every day |
+| *"Use monospace headlines and a narrow column."* | A compact reading view |
 
 Click **Save & rebuild** to apply them right away.
 
 **Sites the agent never reads.** Enter one host per line; subdomains are included,
 and `*.example.com` is supported. The editable defaults include common webmail,
 sign-in and document hosts. **Save & rebuild** saves the list and applies it to
-history summaries and URLs requested through `getPageHtml`. A page that redirects
+history summaries, bookmarks and page requests. A page that redirects
 onto a blocked host is dropped before its content is uploaded. Local-network
 addresses (localhost, private IPs, `.local` and `.internal` hosts) are always blocked.
 
@@ -89,40 +85,36 @@ expects. Both are free text, and you can change them later in Settings. They
 take effect from your next build.
 
 **Rebuild automatically.** On by default. While Chrome is open, the extension
-rebuilds in the background once the current homepage is 6 hours old. A failed
-attempt waits 6 hours before it tries again, and the failure stays on the new
-tab — and in a system notification — until you dismiss it or a build succeeds.
-It only starts after you've built once by hand.
+rebuilds after 6 hours. Requests can retry up to twice within seconds, even on manual builds.
+With automatic rebuilds enabled, persistent failures retry after 15 minutes (or later
+if the service requests it), up to three times for content and once for design.
+The first build is manual. Authentication failures pause automatic builds until
+you update the configuration.
 
-**↻ Rebuild** in the top-right corner rebuilds right away.
+**AI-designed layouts.** Turn this off to use the local reading view and skip
+the design request. If a design fails, the local view shows the new stories.
+Use **Redesign** to request a new layout without gathering stories again.
+
+**↻ Rebuild** in the bottom-right corner starts a build immediately.
 
 ## Good to know
 
 - **Cost.** Each build is a series of chat completions billed by the provider
   behind your base URL. What it costs depends on the model and on how much it
   reads. You can turn off automatic rebuilds to build only when you ask.
-- **What it can see.** It ranks the sites in your history and opens up to 8 of
-  them per build. It skips search engines, webmail, banking and logged-out
-  marketing pages. Anything it can't open is reported, not hidden.
-- **Links are real.** Every link on the page comes from a page the agent actually
-  read. It's told never to invent a URL.
-- **Interrupted builds.** If Chrome closes mid-build, that run stops. The last
-  homepage that finished is still there; start a new build from the new tab.
+- **Links.** The extension resolves article IDs against captured links and
+  bookmarks. The model cannot supply its own navigation targets.
+- **Interrupted builds.** The previous edition stays available. A retry can
+  reuse local source summaries for up to an hour or redesign a saved edition.
 - **Updating.** After pulling new code, run `npx pnpm@10.11.1 build` again, then
   click the reload icon on the extension in `chrome://extensions`.
 
 ## How it works
 
-1. **`getHistory`**: the agent gets a ranked summary of your most-visited domains.
-2. **`getPageHtml`**: it picks up to 8 pages, which the extension opens in a
-   background window, cleans up, and returns inline in the tool result. Long
-   pages are truncated.
-3. **`submitHomepage`**: it submits one React component, which the new tab renders.
-
-The extension's background worker runs the chat loop directly against your base
-URL, with no server of ours in between. The browser tools run in the extension
-because they need `chrome.history` and `chrome.tabs`. Scraped pages are untrusted
-input and come back as tool results, not as files.
+1. The model selects up to eight pages from filtered history and bookmarks.
+2. The extension extracts article candidates. The model edits a structured edition.
+3. A separate request proposes HTML and CSS. The extension checks the layout
+   in a script-disabled frame, then confirms the edition and records shown links.
 
 See **[ARCHITECTURE.md](./ARCHITECTURE.md)** for the event flow, the layout, and
 the gotchas worth knowing.
@@ -143,7 +135,7 @@ pnpm extension:test      # loads the built extension into headless Chrome (no AP
 
 cp .env.example .env     # set AI_NEWTAB_BASE_URL, AI_NEWTAB_API_KEY, and AI_NEWTAB_MODEL, then:
 pnpm agent:run           # a full build against that API, with fixture history
-pnpm agent:verify        # check the output actually renders
+pnpm agent:verify        # check the saved edition JSON and article links
 ```
 
 ## Status

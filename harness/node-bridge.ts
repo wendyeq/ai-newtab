@@ -10,7 +10,7 @@ import { join } from "node:path";
 import type { BrowserBridge, RawBookmark, RawSiteMetadata, ScrapedPage } from "@homepage/agent-core";
 
 export const OUT_DIR = join(import.meta.dir, "out");
-export const OUT_PATH = join(OUT_DIR, "homepage.tsx");
+export const OUT_PATH = join(OUT_DIR, "homepage.json");
 
 /** Stand-in for what the extension's lib/history.ts produces from chrome.history. */
 export function fixtureHistory(now = Date.now()): RawSiteMetadata[] {

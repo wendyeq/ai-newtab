@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { compileHomepage, validateHomepageTsx } from "../apps/extension/lib/transpile";
+import { compileHomepage, validateHomepageTsx } from "./transpile";
 
 describe("compileHomepage", () => {
   test("compiles valid TSX into CommonJS without raw import statements", () => {

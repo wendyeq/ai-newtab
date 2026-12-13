@@ -42,9 +42,9 @@ function reduce(state: BuildState, msg: BuildMsg): BuildState {
  * Thin client onto the worker-hosted build. Connects the port, subscribes for a
  * snapshot, and reduces incoming deltas into React state. Every open tab runs
  * one of these, so they all render the same live run. `onDone` receives the
- * new homepage's raw TSX.
+ * candidate notification.
  */
-export function useHomepageBuild(onDone: (code: string) => void) {
+export function useHomepageBuild(onDone: (redesign: boolean) => void) {
   const [state, setState] = useState<BuildState>(INITIAL_BUILD_STATE);
   const [tidy, setTidy] = useState<TidyStatus>(IDLE_TIDY_STATUS);
   const portRef = useRef<Port | null>(null);
@@ -58,7 +58,8 @@ export function useHomepageBuild(onDone: (code: string) => void) {
     const handleMsg = (raw: unknown) => {
       heardWorkerRef.current = true;
       const msg = raw as BuildMsg;
-      if (msg.kind === "done") onDoneRef.current(msg.code);
+      if (msg.kind === "simpleReady") onDoneRef.current(false);
+      if (msg.kind === "done") onDoneRef.current(msg.redesign);
       if (msg.kind === "tidyStatus") {
         setTidy(msg.status);
         return;
@@ -98,8 +99,8 @@ export function useHomepageBuild(onDone: (code: string) => void) {
     };
   }, []);
 
-  const build = useCallback(() => {
-    portRef.current?.postMessage({ kind: "startBuild" } satisfies PageMsg);
+  const build = useCallback((redesign = false) => {
+    portRef.current?.postMessage({ kind: "startBuild", redesign } satisfies PageMsg);
     // Optimistic: flip to the build screen now; the worker's snapshot and
     // deltas take over from here.
     setState({ ...INITIAL_BUILD_STATE, running: true, phase: "setup" });
@@ -113,5 +114,16 @@ export function useHomepageBuild(onDone: (code: string) => void) {
     portRef.current?.postMessage({ kind } satisfies PageMsg);
   }, []);
 
-  return { state, build, cancel, tidy, tidySend };
+  const reported = useRef(false);
+  const opened = useCallback((outcome: "openedCurrent" | "openedPrevious" | "openedEmpty") => {
+    if (reported.current || !portRef.current) return;
+    reported.current = true;
+    portRef.current.postMessage({ kind: "opened", outcome } satisfies PageMsg);
+  }, []);
+
+  const confirm = useCallback((version: string, creative: boolean) => {
+    portRef.current?.postMessage({ kind: "confirm", version, creative } satisfies PageMsg);
+  }, []);
+
+  return { state, build, cancel, tidy, tidySend, confirm, opened };
 }
